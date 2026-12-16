@@ -1,0 +1,37 @@
+# Plantilla preparada para un único servicio con disco persistente.
+# Revisar RENDER.md y verificar correo, instalación y almacenamiento antes de operar.
+services:
+  - type: web
+    name: club-fidelidad
+    runtime: node
+    plan: starter
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    disk:
+      name: club-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: 24.13.1
+      - key: NODE_ENV
+        value: production
+      - key: CLUB_DEPLOYMENT
+        value: render
+      - key: CLUB_DATABASE_PATH
+        value: /var/data/club.sqlite
+      - key: CLUB_OWNER_EMAIL
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_SECURE
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false

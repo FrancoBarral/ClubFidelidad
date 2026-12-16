@@ -1,0 +1,25 @@
+{
+  "name": "club-fidelidad",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "start": "node src/server.js",
+    "backup": "node src/backup.js",
+    "negocio": "node src/admin.js",
+    "clave": "node src/restablecer.js",
+    "crear-comercio": "node src/crear-comercio.js"
+  },
+  "engines": {
+    "node": ">=22.16"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cookie-parser": "1.4.7",
+    "express": "4.22.3",
+    "nodemailer": "^10.6.1",
+    "qrcode": "^1.5.4",
+    "zod": "3.25.76"
+  }
+}
