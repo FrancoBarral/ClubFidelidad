@@ -1,0 +1,7 @@
+# Configuración temporal para emitir el primer certificado; reemplazar dominio.
+server {
+    listen 80;
+    server_name club.example.com;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/letsencrypt; }
+    location / { return 503; }
+}

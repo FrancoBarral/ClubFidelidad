@@ -1,0 +1,10 @@
+[Unit]
+Description=Copia diaria de Club de fidelidad
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+Unit=club-backup.service
+
+[Install]
+WantedBy=timers.target

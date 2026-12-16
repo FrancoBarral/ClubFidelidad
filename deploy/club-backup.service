@@ -1,0 +1,16 @@
+[Unit]
+Description=Copia local consistente de Club de fidelidad
+
+[Service]
+Type=oneshot
+User=club
+Group=club
+WorkingDirectory=/opt/club/app
+EnvironmentFile=/etc/club/club.env
+ExecStart=/bin/sh -c 'exec /usr/bin/node /opt/club/app/src/backup.js /var/lib/club/backups/club-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).sqlite'
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/club
+UMask=0077
