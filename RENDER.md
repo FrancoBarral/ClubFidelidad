@@ -23,8 +23,16 @@ Render proporciona el puerto y la URL HTTPS. El Blueprint configura una base SQL
 - Registrá y confirmá el dueño, ingresá al panel y creá una cuenta cliente. Probá adhesión, tarjeta, compra por número y QR, beneficios, canje, salida y recuperación de contraseña. Comprobá la entrega real de los correos.
 - El límite de intentos se basa en la dirección de conexión. Detrás del proxy de Render varios usuarios podrían compartir el mismo límite de 10 intentos por 15 minutos. Debe verificarse y corregirse con la configuración de proxy real antes de usar el servicio con clientes; no confiar en cabeceras enviadas por el usuario sin validar.
 - Configurá y probá copias externas protegidas. Desde la Shell del servicio en ejecución, `npm run backup -- /var/data/copia-nueva.sqlite` crea una copia consistente, pero esa copia sigue en el mismo disco y no protege por sí sola ante su pérdida. Hay que transferirla a otro almacenamiento y ensayar la restauración.
-- Las campañas son borradores, no envían mensajes; Google y Apple no están implementados. El QR identifica la tarjeta y no verifica la identidad de quien lo presenta. Revisá los textos legales y el tratamiento de datos antes de comercializar.
+- Las campañas por correo usan el SMTP del servicio; WhatsApp requiere su configuración adicional descrita abajo. Google y Apple no están implementados. El QR identifica la tarjeta y no verifica la identidad de quien lo presenta. Revisá los textos legales y el tratamiento de datos antes de comercializar.
 
 Cambiar `CLUB_OWNER_EMAIL` no revoca automáticamente el acceso del dueño anterior. El acceso a comercios adicionales requiere administración explícita; no se crean automáticamente para otros negocios.
 
 Referencias: [Render Blueprint](https://render.com/docs/blueprint-spec), [discos persistentes](https://render.com/docs/disks), [variables de entorno](https://render.com/docs/environment-variables).
+
+## Campañas y reportes
+
+El panel permite enviar campañas por correo con el SMTP configurado. La audiencia se limita a clientes adheridos al comercio que dieron permiso para ese canal; se verifica otra vez el consentimiento al procesar cada envío. El envío queda en cola y el historial muestra enviados, pendientes, fallidos y omitidos. El límite es 500 destinatarios por campaña. Usá un proveedor SMTP que permita envíos comerciales y respete sus límites; Gmail personal puede limitar o bloquear campañas.
+
+Para WhatsApp se requiere una cuenta de **WhatsApp Business Platform / Meta Cloud API** con un número y una plantilla de marketing aprobada. Cargá `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_API_VERSION` y `WHATSAPP_LANGUAGE` en Environment del servicio Render; el token se guarda allí como secreto. La aplicación envía solamente a clientes adheridos con teléfono válido y consentimiento WhatsApp activo. La pantalla solicita el nombre aprobado y sus valores variables en el orden definido por la plantilla. Una cuenta de WhatsApp personal por sí sola no permite envíos automáticos.
+
+El detalle de compras por cliente y el resumen de ventas por día consultan únicamente compras registradas mediante la tarjeta de fidelidad; no reemplazan ni pretenden ser un sistema de caja o facturación.

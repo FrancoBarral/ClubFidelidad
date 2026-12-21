@@ -24,7 +24,8 @@ export function loadConfig(env = process.env) {
   for (const key of ['SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM']) if (!env[key]) throw new Error(`Falta configurar ${key}`);
   const smtpPort = Number(env.SMTP_PORT);
   if (!Number.isInteger(smtpPort) || smtpPort < 1 || smtpPort > 65535 || !['true','false'].includes(env.SMTP_SECURE) || /[\r\n]/.test(env.SMTP_FROM)) throw new Error('Configuración SMTP inválida');
-  return { production, render, ownerEmail, host:render?'0.0.0.0':'127.0.0.1', port, origins: [origin.origin], smtp: { host: env.SMTP_HOST, port: smtpPort, secure: env.SMTP_SECURE === 'true', user: env.SMTP_USER, pass: env.SMTP_PASSWORD, from: env.SMTP_FROM } };
+  if ((env.WHATSAPP_PHONE_NUMBER_ID && !/^\d{5,30}$/.test(env.WHATSAPP_PHONE_NUMBER_ID)) || (env.WHATSAPP_API_VERSION && !/^v\d+\.\d+$/.test(env.WHATSAPP_API_VERSION))) throw new Error('Configuración de WhatsApp inválida');
+  return { production, render, ownerEmail, host:render?'0.0.0.0':'127.0.0.1', port, origins: [origin.origin], smtp: { host: env.SMTP_HOST, port: smtpPort, secure: env.SMTP_SECURE === 'true', user: env.SMTP_USER, pass: env.SMTP_PASSWORD, from: env.SMTP_FROM }, whatsapp: { accessToken: env.WHATSAPP_ACCESS_TOKEN, phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID, apiVersion: env.WHATSAPP_API_VERSION, language: env.WHATSAPP_LANGUAGE || 'es_AR' } };
 }
 
 export function assertStorage(config) {

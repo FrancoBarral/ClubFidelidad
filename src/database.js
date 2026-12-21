@@ -10,6 +10,10 @@ export function openDatabase(path = resolve(process.env.CLUB_DATABASE_PATH || 'd
   if (path !== ':memory:') db.exec('PRAGMA journal_mode = WAL');
   db.exec(readFileSync(new URL('../db/schema.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('../db/extras.sql', import.meta.url), 'utf8'));
+  db.exec(`CREATE TABLE IF NOT EXISTS business_details (business_id TEXT PRIMARY KEY REFERENCES businesses(id) ON DELETE CASCADE, address TEXT NOT NULL DEFAULT '', photo BLOB);
+  CREATE TABLE IF NOT EXISTS user_photos (user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, photo BLOB NOT NULL);`);
+  if (!db.prepare('PRAGMA table_info(purchases)').all().some(c => c.name === 'points_recorded')) db.exec('ALTER TABLE purchases ADD COLUMN points_recorded INTEGER NOT NULL DEFAULT 0');
+  if (!db.prepare('PRAGMA table_info(campaigns)').all().some(c => c.name === 'template_name')) db.exec("ALTER TABLE campaigns ADD COLUMN template_name TEXT NOT NULL DEFAULT ''");
   db.exec(`CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     expires_at INTEGER NOT NULL

@@ -1,6 +1,6 @@
 # Instalación de la primera versión en un servidor
 
-Esta versión está preparada para una única instancia de Node.js en Linux, detrás de Nginx con HTTPS y con SQLite en un disco persistente. No admite varias instancias compartiendo el archivo ni alta disponibilidad. El comercio piloto inicial es Charcutería Barral; Café del Barrio solo se crea en modo local. Las campañas son borradores y no envían mensajes.
+Esta versión está preparada para una única instancia de Node.js en Linux, detrás de Nginx con HTTPS y con SQLite en un disco persistente. No admite varias instancias compartiendo el archivo ni alta disponibilidad. El comercio piloto inicial es Charcutería Barral; Café del Barrio solo se crea en modo local. Las campañas se envían a clientes adheridos con consentimiento vigente: correo mediante SMTP y WhatsApp mediante Meta Cloud API con una plantilla aprobada. El panel incluye historial de compras por cliente y un resumen de compras por día; no es un sistema de caja.
 
 La configuración, el correo y los flujos se probaron localmente, incluido SMTP cifrado de prueba. **No se probó aún la instalación en un servidor Linux real ni con tu proveedor SMTP, porque todavía no existen esos servicios.** Antes de operar con clientes reales hay que hacer la prueba final indicada abajo, configurar copia externa y revisar los textos y obligaciones aplicables con los datos del responsable.
 
@@ -31,7 +31,7 @@ Estos comandos son una guía para una distribución Linux con systemd, Nginx y C
 - Habilitar una cuenta del comercio y adherir un cliente. Registrar una compra por número, probar el QR si el navegador soporta `BarcodeDetector`, comprobar el beneficio y canjearlo. Revisar que otro comercio no pueda operar esa tarjeta.
 - Ensayar la restauración sin sobrescribir la base activa: detener la aplicación de prueba, copiar el respaldo a una ruta nueva, iniciarla apuntando `CLUB_DATABASE_PATH` a esa copia y comprobar cuentas, tarjetas y movimientos. Restaurar la configuración original después. Verificar también la copia externa.
 - Verificar monitoreo de disponibilidad, fallos de correo, espacio de disco y respaldos; establecer quién atiende incidentes. Mantener actualizado Node, Nginx, dependencias y sistema operativo.
-- Completar y revisar con asesoramiento apropiado los términos de uso, política de privacidad, datos del responsable y tratamiento de datos para Argentina. Las preferencias de marketing se guardan, pero no existe envío de campañas ni gestión de bajas por canal.
+- Completar y revisar con asesoramiento apropiado los términos de uso, política de privacidad, datos del responsable y tratamiento de datos para Argentina. Las preferencias de marketing se aplican por canal; el envío vuelve a comprobar el consentimiento y la adhesión al comercio justo antes de entregar cada mensaje.
 
 ## Operación y límites
 

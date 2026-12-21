@@ -9,10 +9,12 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFileSync } from 'node:fs';
 import { openDatabase } from './database.js';
 import { purchase, redeem } from './store.js';
-import { redeemExtra } from './extras.js';
+import { discountPercent } from './discounts.js';
+import { redeemExtra, temporalPeriod, usageAvailability } from './extras.js';
 import { checkLoginLimit } from './login-limit.js';
 import { loadConfig, assertStorage } from './config.js';
 import { createMailer } from './mail.js';
+import { createCampaignSender } from './campaigns.js';
 import { issueToken, consumeToken } from './account-tokens.js';
 import { isIP } from 'node:net';
 
@@ -21,11 +23,12 @@ assertStorage(config);
 const db = openDatabase();
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({limit:'32kb'}));
+app.use(express.json({limit:'400kb'}));
 app.use(cookieParser());
 const router = express.Router();
 const { port } = config;
 const sendMail = config.production ? createMailer(config) : null;
+const sendCampaign = config.production ? createCampaignSender(config) : null;
 function clientAddress(req) {
  const peer=req.socket.remoteAddress || '';
  // The server is loopback-only; nginx must overwrite X-Real-IP, never append it.
@@ -50,14 +53,14 @@ const schemas = {
  token: iv.object({token:iv.string().min(43).max(43)}).strict(),
  reset: iv.object({token:iv.string().min(43).max(43),password}).strict(),
  lookup: iv.object({number:string(32)}).strict(),
- buy: iv.object({number:string(32),amountMinor:iv.number().int().min(1).max(10000000000),key:iv.string().uuid()}).strict(),
+ buy: iv.object({number:string(32),amountMinor:iv.number().int().min(1).max(10000000000),key:iv.string().uuid(),discountBenefitId:iv.string().uuid().optional()}).strict(),
  redeem: iv.object({rewardId:iv.string().uuid()}).strict(),
- benefit: iv.object({name:string(80),kind:iv.enum(['stamps','points','weekday','month','monthday','birthday']),reward:string(160),target:iv.number().int().min(1).max(100000),minimumMinor:iv.number().int().min(0).max(10000000000),pointsStepMinor:iv.number().int().min(1).max(10000000000),weekday:iv.number().int().min(0).max(6),month:iv.number().int().min(1).max(12),dayOfMonth:iv.number().int().min(1).max(31)}).strict(),
- appearance: iv.object({name:string(80),theme:iv.enum(['forest','terracotta','sage'])}).strict(),
+ benefit: iv.object({name:string(80),kind:iv.enum(['stamps','points','weekday','month','monthday','birthday','birthday_month']),reward:string(160),target:iv.number().int().min(1).max(100000),minimumMinor:iv.number().int().min(0).max(10000000000),pointsStepMinor:iv.number().int().min(1).max(10000000000),weekday:iv.number().int().min(0).max(6),month:iv.number().int().min(1).max(12),dayOfMonth:iv.number().int().min(1).max(31),maxPerDay:iv.number().int().min(0).max(1000).optional()}).strict(),
+ appearance: iv.object({name:string(80),theme:iv.enum(['forest','terracotta','sage']),address:iv.string().max(200).optional()}).strict(),
  baseSetting: iv.object({enabled:iv.boolean()}).strict(),
  toggle: iv.object({id:iv.string().uuid(),active:iv.boolean()}).strict(),
- campaign: iv.object({name:string(80),channel:iv.enum(['email','whatsapp']),subject:iv.string().max(120),message:string(1000)}).strict(),
- profile: iv.object({birthday:iv.string().max(10),phone:iv.string().max(25),emailMarketing:iv.boolean(),whatsappMarketing:iv.boolean()}).strict(),
+ campaign: iv.object({name:string(80),channel:iv.enum(['email','whatsapp']),subject:iv.string().max(120),message:iv.string().max(1000),templateName:iv.string().max(100)}).strict(),
+ profile: iv.object({name:string(80).optional(),birthday:iv.string().max(10),phone:iv.string().max(25),emailMarketing:iv.boolean(),whatsappMarketing:iv.boolean()}).strict(),
  config: iv.object({target:iv.number().int().min(1).max(100),minimumMinor:iv.number().int().min(0).max(10000000000),reward:string(160)}).strict(),
 };
 const hash = token => createHash('sha256').update(token).digest('hex');
@@ -96,8 +99,8 @@ function cardInfo(userId) {
  const rewards=db.prepare('SELECT id,description,status,created_at FROM rewards WHERE card_id=? AND business_id=? ORDER BY created_at DESC').all(card.id,business.id);
  const history=db.prepare('SELECT amount_minor,created_at FROM purchases WHERE card_id=? AND business_id=? ORDER BY rowid DESC LIMIT 20').all(card.id,business.id);
  const extraRewards=db.prepare('SELECT id,description,status,created_at FROM extra_rewards WHERE card_id=? AND business_id=? ORDER BY created_at DESC').all(card.id,business.id);
- const extras=db.prepare("SELECT b.name,CASE WHEN d.day_of_month IS NOT NULL THEN 'monthday' ELSE b.kind END AS kind,b.reward,b.target,d.day_of_month,COALESCE(p.balance,0) AS balance FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN extra_progress p ON p.benefit_id=b.id AND p.card_id=? WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at").all(card.id,business.id);
- return {number:card.card_number,progress,target:p.target,reward:p.reward,rewards:[...rewards,...extraRewards],history,extras};
+ const extras=db.prepare("SELECT b.name,CASE WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,d.day_of_month,ul.max_per_day,COALESCE(p.balance,0) AS balance FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id LEFT JOIN extra_progress p ON p.benefit_id=b.id AND p.card_id=? WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at").all(card.id,business.id);
+ return {number:card.card_number,progress,target:p.target,reward:p.reward,baseMinimum:p.minimum_minor,rewards:[...rewards,...extraRewards],history,extras};
 }
 function lookup(number) {
  const card=db.prepare("SELECT c.id,c.card_number,u.display_name FROM cards c JOIN users u ON u.id=c.user_id WHERE c.card_number=? AND c.business_id=? AND c.status='active'").get(number,business.id);
@@ -105,7 +108,12 @@ function lookup(number) {
  const p=program(); const stamps=db.prepare('SELECT stamps FROM progress WHERE card_id=? AND program_id=?').get(card.id,p.id)?.stamps ?? 0;
  const rewards=db.prepare("SELECT id,description FROM rewards WHERE card_id=? AND business_id=? AND status='available' ORDER BY created_at").all(card.id,business.id);
  const more=db.prepare("SELECT id,description FROM extra_rewards WHERE card_id=? AND business_id=? AND status='available' ORDER BY created_at").all(card.id,business.id);
- return {id:card.id,number:card.card_number,name:card.display_name,stamps,target:p.target,rewards:[...rewards,...more]};
+ const enabled=db.prepare('SELECT base_program_enabled FROM business_settings WHERE business_id=?').get(business.id)?.base_program_enabled !== 0;
+ const extras=db.prepare("SELECT b.name,CASE WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,d.day_of_month,ul.max_per_day,COALESCE(p.balance,0) AS balance FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id LEFT JOIN extra_progress p ON p.benefit_id=b.id AND p.card_id=? WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at").all(card.id,business.id);
+ const birthday=db.prepare('SELECT p.birthday FROM cards c LEFT JOIN customer_profiles p ON p.user_id=c.user_id WHERE c.id=? AND c.business_id=?').get(card.id,business.id)?.birthday;
+ const temporal=db.prepare("SELECT b.id,b.name,b.kind,b.reward,b.minimum_minor,b.weekday,b.month,d.day_of_month,bp.period AS birthday_period FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id WHERE b.business_id=? AND b.active=1 AND b.kind IN ('weekday','month','birthday') ORDER BY b.created_at").all(business.id);
+ const promotions=temporal.filter(b=>{const period=temporalPeriod(b,birthday);return period&&usageAvailability(db,card.id,b.id,period).allowed}).map(b=>({id:b.id,name:b.name,reward:b.reward,minimum_minor:b.minimum_minor,percent:discountPercent(b.reward)}));
+ return {id:card.id,number:card.card_number,name:card.display_name,stamps,target:p.target,baseEnabled:enabled,extras,promotions,rewards:[...rewards,...more]};
 }
 router.use((req,res,next)=>{
  const token=req.cookies?.club_session;
@@ -124,14 +132,18 @@ router.use((req,res,next)=>{
 const sourcePage=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
 const page=config.production ? sourcePage.replace('<div class="notice">VERSIÓN LOCAL DE PRUEBA · Los datos quedan en esta computadora.</div>','') : sourcePage;
 const css=readFileSync(new URL('../public/style.css',import.meta.url),'utf8');
+const favicon=readFileSync(new URL('../public/favicon.svg',import.meta.url),'utf8');
 const js=readFileSync(new URL('../public/app.js',import.meta.url),'utf8');
+const qrReader=readFileSync(new URL('../node_modules/jsqr/dist/jsQR.js',import.meta.url),'utf8');
 router.get('/health',(_req,res)=>{db.prepare('SELECT 1').get();res.json({ok:true});});
 router.get('/',(_req,res)=>res.type('html').send(page));
 router.get('/style.css',(_req,res)=>res.type('css').send(css));
+router.get('/favicon.svg',(_req,res)=>res.type('image/svg+xml').send(favicon));
 router.get('/app.js',(_req,res)=>res.type('js').send(js));
+router.get('/qr-reader.js',(_req,res)=>res.type('js').send(qrReader));
 router.get('/api/card-qr',route(async(req,res)=>{const u=requireUser(req);const card=cardInfo(u.id);if(!card)throw new Error('No se pudo completar la operación.');const png=await QRCode.toBuffer(`CLUB:${card.number}`,{type:'png',width:240,margin:2});res.type('png').send(png);}));
-router.get('/api/me',(req,res)=>{ const user=current(req); if(!user)return res.json({user:null}); const role=db.prepare('SELECT role FROM business_memberships WHERE user_id=? AND business_id=?').get(user.id,business.id); const staffBusinesses=db.prepare('SELECT b.id,b.name FROM businesses b JOIN business_memberships m ON m.business_id=b.id WHERE m.user_id=? ORDER BY b.name').all(user.id); res.json({staffBusinesses,selectedBusinessId:business.id,user:{name:user.display_name,email:user.email,role:role?.role??null},business:db.prepare('SELECT name,theme FROM businesses WHERE id=?').get(business.id),card:cardInfo(user.id),program:program(),baseEnabled:db.prepare('SELECT base_program_enabled FROM business_settings WHERE business_id=?').get(business.id)?.base_program_enabled !== 0}); });
-function route(handler) { return async(req,res)=>{ try { await handler(req,res); } catch(error) { const safe=['Revisá los datos ingresados.','Ingresá a tu cuenta.','Esta cuenta no tiene acceso al panel del negocio.','No encontramos una tarjeta activa con ese número.','El correo ya está registrado.','Correo o contraseña incorrectos.','La compra no cumple el monto mínimo.','La recompensa ya no está disponible.','No se puede cambiar el programa después de registrar compras.','La contraseña supera el límite de 72 bytes.','Fecha de cumpleaños inválida.','Número de teléfono inválido.','Para WhatsApp ingresá un número válido.','La compra supera el límite del programa.']; const message=safe.includes(error.message)?error.message:'No se pudo completar la operación.'; res.status(400).json({error:message}); } }; }
+router.get('/api/me',(req,res)=>{ const user=current(req); if(!user)return res.json({user:null}); const role=db.prepare('SELECT role FROM business_memberships WHERE user_id=? AND business_id=?').get(user.id,business.id); const staffBusinesses=db.prepare('SELECT b.id,b.name FROM businesses b JOIN business_memberships m ON m.business_id=b.id WHERE m.user_id=? ORDER BY b.name').all(user.id); res.json({staffBusinesses,selectedBusinessId:business.id,user:{name:user.display_name,email:user.email,role:role?.role??null},business:db.prepare("SELECT b.name,b.theme,COALESCE(d.address,'') AS address,CASE WHEN d.photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM businesses b LEFT JOIN business_details d ON d.business_id=b.id WHERE b.id=?").get(business.id),card:cardInfo(user.id),program:program(),baseEnabled:db.prepare('SELECT base_program_enabled FROM business_settings WHERE business_id=?').get(business.id)?.base_program_enabled !== 0}); });
+function route(handler) { return async(req,res)=>{ try { await handler(req,res); } catch(error) { const safe=['Revisá los datos ingresados.','Ingresá a tu cuenta.','Esta cuenta no tiene acceso al panel del negocio.','No encontramos una tarjeta activa con ese número.','El correo ya está registrado.','Correo o contraseña incorrectos.','La compra no cumple el monto mínimo.','La recompensa ya no está disponible.','No se puede cambiar el programa después de registrar compras.','La contraseña supera el límite de 72 bytes.','Fecha de cumpleaños inválida.','Número de teléfono inválido.','Para WhatsApp ingresá un número válido.','La compra supera el límite del programa.','El descuento ya no está disponible o no cumple las condiciones.']; const message=safe.includes(error.message)?error.message:'No se pudo completar la operación.'; res.status(400).json({error:message}); } }; }
 router.post('/api/register',route(async(req,res)=>{
  if(limit(req,res,'register'))return;
  const d=parse(req,schemas.register); const email=d.email.trim().toLowerCase();
@@ -172,7 +184,7 @@ router.post('/api/reset-password',route(async(req,res)=>{
 }));
 router.get('/api/businesses',route(async(req,res)=>{
  const u=requireUser(req);
- const businesses=db.prepare("SELECT b.id,b.name,b.theme,CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS joined FROM businesses b LEFT JOIN cards c ON c.business_id=b.id AND c.user_id=? AND c.status='active' ORDER BY b.name").all(u.id);
+ const businesses=db.prepare("SELECT b.id,b.name,b.theme,COALESCE(d.address,'') AS address,CASE WHEN d.photo IS NULL THEN 0 ELSE 1 END AS has_photo,CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS joined FROM businesses b LEFT JOIN business_details d ON d.business_id=b.id LEFT JOIN cards c ON c.business_id=b.id AND c.user_id=? AND c.status='active' ORDER BY b.name").all(u.id);
  res.json({businesses});
 }));
 router.post('/api/join',route(async(req,res)=>{
@@ -193,15 +205,15 @@ router.post('/api/select-business',route(async(req,res)=>{
 router.post('/api/login',route(async(req,res)=>{if(limit(req,res,'login'))return;const d=parse(req,schemas.login); if(Buffer.byteLength(d.password,'utf8')>72) throw new Error('Correo o contraseña incorrectos.'); const u=db.prepare('SELECT id,password_hash,email_verified FROM users WHERE email=?').get(d.email.trim().toLowerCase()); if(!u || !await bcrypt.compare(d.password,u.password_hash) || (config.production && !u.email_verified))throw new Error('Correo o contraseña incorrectos.'); assignInitialOwner(u.id);newSession(res,u.id);res.json({ok:true});}));
 router.post('/api/logout',route(async(req,res)=>{const token=req.cookies?.club_session;if(token)db.prepare('DELETE FROM sessions WHERE token_hash=?').run(hash(token));res.clearCookie('club_session',{path:'/'});res.json({ok:true});}));
 router.post('/api/lookup',route(async(req,res)=>{requireStaff(req);const d=parse(req,schemas.lookup);res.json(lookup(d.number.trim().toUpperCase()));}));
-router.post('/api/purchase',route(async(req,res)=>{const staff=requireStaff(req);const d=parse(req,schemas.buy);const card=lookup(d.number.trim().toUpperCase());const p=program();const enabled=db.prepare('SELECT base_program_enabled FROM business_settings WHERE business_id=?').get(business.id)?.base_program_enabled !== 0;if(enabled && d.amountMinor<p.minimum_minor)throw new Error('La compra no cumple el monto mínimo.'); const result=purchase(db,{actorId:staff.id,businessId:business.id,cardId:card.id,programId:p.id,amountMinor:d.amountMinor,purchaseId:getRandomUUID(),rewardId:getRandomUUID(),idempotencyKey:d.key,baseEnabled:enabled});res.json({...result,card:lookup(d.number.trim().toUpperCase())});}));
+router.post('/api/purchase',route(async(req,res)=>{const staff=requireStaff(req);const d=parse(req,schemas.buy);const card=lookup(d.number.trim().toUpperCase());const p=program();const enabled=db.prepare('SELECT base_program_enabled FROM business_settings WHERE business_id=?').get(business.id)?.base_program_enabled !== 0;const result=purchase(db,{actorId:staff.id,businessId:business.id,cardId:card.id,programId:p.id,amountMinor:d.amountMinor,purchaseId:getRandomUUID(),rewardId:getRandomUUID(),idempotencyKey:d.key,baseEnabled:enabled,discountBenefitId:d.discountBenefitId});res.json({...result,card:lookup(d.number.trim().toUpperCase())});}));
 router.post('/api/redeem',route(async(req,res)=>{const staff=requireStaff(req),d=parse(req,schemas.redeem);try{const extra=db.prepare('SELECT id FROM extra_rewards WHERE id=? AND business_id=?').get(d.rewardId,business.id); if(extra) redeemExtra(db,{actorId:staff.id,businessId:business.id,rewardId:d.rewardId}); else redeem(db,{actorId:staff.id,businessId:business.id,rewardId:d.rewardId});}catch(e){if(e.message==='Recompensa no disponible')throw new Error('La recompensa ya no está disponible.');throw e;}res.json({ok:true});}));
 router.post('/api/config',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.config);if(db.prepare('SELECT 1 FROM purchases WHERE business_id=? LIMIT 1').get(business.id))throw new Error('No se puede cambiar el programa después de registrar compras.');db.prepare('UPDATE programs SET target=?,minimum_minor=?,reward=? WHERE id=?').run(d.target,d.minimumMinor,d.reward.trim(),program().id);res.json({ok:true});}));
 
 router.get('/api/business-data',route(async(req,res)=>{
  requireStaff(req);
- const clients=db.prepare("SELECT c.card_number,u.display_name FROM cards c JOIN users u ON u.id=c.user_id WHERE c.business_id=? AND c.status='active' ORDER BY u.display_name").all(business.id);
- const benefits=db.prepare("SELECT b.id,b.name,CASE WHEN d.day_of_month IS NOT NULL THEN 'monthday' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,b.active,d.day_of_month FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id WHERE b.business_id=? ORDER BY b.created_at DESC").all(business.id);
- const campaigns=db.prepare('SELECT id,name,channel,subject,message,created_at FROM campaigns WHERE business_id=? ORDER BY created_at DESC').all(business.id);
+ const clients=db.prepare("SELECT c.card_number,c.id AS card_id,u.display_name FROM cards c JOIN users u ON u.id=c.user_id WHERE c.business_id=? AND c.status='active' ORDER BY u.display_name").all(business.id);
+ const benefits=db.prepare("SELECT b.id,b.name,CASE WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,b.active,d.day_of_month,ul.max_per_day FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id WHERE b.business_id=? ORDER BY b.created_at DESC").all(business.id);
+ const campaigns=db.prepare("SELECT c.id,c.name,c.channel,c.subject,c.message,c.created_at,COALESCE(SUM(d.status='sent'),0) AS sent,COALESCE(SUM(d.status='failed'),0) AS failed,COALESCE(SUM(d.status='pending')+SUM(d.status='sending'),0) AS pending,COALESCE(SUM(d.status='skipped'),0) AS skipped FROM campaigns c LEFT JOIN campaign_deliveries d ON d.campaign_id=c.id WHERE c.business_id=? GROUP BY c.id ORDER BY c.created_at DESC").all(business.id);
  const eligible=db.prepare("SELECT SUM(CASE WHEN p.email_marketing=1 THEN 1 ELSE 0 END) AS email,SUM(CASE WHEN p.whatsapp_marketing=1 AND p.phone IS NOT NULL AND p.phone<>'' THEN 1 ELSE 0 END) AS whatsapp FROM cards c LEFT JOIN customer_profiles p ON p.user_id=c.user_id WHERE c.business_id=? AND c.status='active'").get(business.id);
  const baseEnabled=db.prepare('SELECT base_program_enabled FROM business_settings WHERE business_id=?').get(business.id)?.base_program_enabled !== 0;
  res.json({clients,benefits,campaigns,baseEnabled,eligible:{email:eligible.email||0,whatsapp:eligible.whatsapp||0}});
@@ -211,27 +223,112 @@ router.post('/api/benefit',route(async(req,res)=>{
  const id=getRandomUUID();
  db.exec('BEGIN IMMEDIATE');
  try {
-  db.prepare('INSERT INTO extra_benefits(id,business_id,name,kind,reward,target,minimum_minor,points_step_minor,weekday,month) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id,business.id,d.name.trim(),d.kind==='monthday'?'month':d.kind,d.reward.trim(),d.target,d.minimumMinor,d.pointsStepMinor,d.weekday,d.month);
+  db.prepare('INSERT INTO extra_benefits(id,business_id,name,kind,reward,target,minimum_minor,points_step_minor,weekday,month) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id,business.id,d.name.trim(),d.kind==='monthday'?'month':d.kind==='birthday_month'?'birthday':d.kind,d.reward.trim(),d.target,d.minimumMinor,d.pointsStepMinor,d.weekday,d.month);
   if(d.kind==='monthday') db.prepare('INSERT INTO benefit_month_days(benefit_id,day_of_month) VALUES (?,?)').run(id,d.dayOfMonth);
+  if(d.kind==='birthday_month') db.prepare("INSERT INTO benefit_birthday_periods(benefit_id,period) VALUES (?,'month')").run(id);
+  if(['weekday','month','monthday','birthday','birthday_month'].includes(d.kind)&&d.maxPerDay!==undefined) db.prepare('INSERT INTO benefit_usage_limits(benefit_id,max_per_day) VALUES (?,?)').run(id,d.maxPerDay);
   db.exec('COMMIT');
  } catch(error) {db.exec('ROLLBACK');throw error;}
  res.json({ok:true});
 }));
-router.post('/api/appearance',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.appearance);db.prepare('UPDATE businesses SET name=?,theme=? WHERE id=?').run(d.name.trim(),d.theme,business.id);res.json({ok:true});}));
+router.post('/api/appearance',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.appearance);db.prepare('UPDATE businesses SET name=?,theme=? WHERE id=?').run(d.name.trim(),d.theme,business.id);if(d.address!==undefined)db.prepare("INSERT INTO business_details(business_id,address) VALUES (?,?) ON CONFLICT(business_id) DO UPDATE SET address=excluded.address").run(business.id,d.address.trim());res.json({ok:true});}));
 router.post('/api/base-setting',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.baseSetting);db.prepare('INSERT INTO business_settings(business_id,base_program_enabled) VALUES (?,?) ON CONFLICT(business_id) DO UPDATE SET base_program_enabled=excluded.base_program_enabled').run(business.id,d.enabled?1:0);res.json({ok:true});}));
+router.post('/api/benefit-usage-limit',route(async(req,res)=>{
+ const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');
+ const d=parse(req,iv.object({id:iv.string().uuid(),maxPerDay:iv.number().int().min(0).max(1000)}).strict());
+ const benefit=db.prepare("SELECT id FROM extra_benefits WHERE id=? AND business_id=? AND kind IN ('weekday','month','birthday')").get(d.id,business.id);
+ if(!benefit)return res.status(404).json({error:'Beneficio no encontrado.'});
+ db.prepare('INSERT INTO benefit_usage_limits(benefit_id,max_per_day) VALUES (?,?) ON CONFLICT(benefit_id) DO UPDATE SET max_per_day=excluded.max_per_day').run(d.id,d.maxPerDay);
+ res.json({ok:true});
+}));
 router.post('/api/benefit-toggle',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.toggle);const result=db.prepare('UPDATE extra_benefits SET active=? WHERE id=? AND business_id=?').run(d.active?1:0,d.id,business.id);if(result.changes!==1)throw new Error('No se pudo completar la operación.');res.json({ok:true});}));
 router.post('/api/campaign',route(async(req,res)=>{
- const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.campaign);
- db.prepare('INSERT INTO campaigns(id,business_id,name,channel,subject,message,created_by) VALUES (?,?,?,?,?,?,?)').run(getRandomUUID(),business.id,d.name.trim(),d.channel,d.subject.trim(),d.message.trim(),staff.id);res.json({ok:true});
+ const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');
+ const d=parse(req,schemas.campaign);
+ if(!d.message.trim())return res.status(400).json({error:'Escribí el mensaje de la campaña.'});
+ if(/[\r\n]/.test(d.subject))return res.status(400).json({error:'El asunto no puede contener saltos de línea.'});
+ if(!sendCampaign)return res.status(400).json({error:'El envío de campañas está disponible en el entorno de producción con el proveedor configurado.'});
+ if(d.channel==='whatsapp'){
+  if(!config.whatsapp.accessToken||!config.whatsapp.phoneNumberId||!config.whatsapp.apiVersion)return res.status(400).json({error:'Falta configurar WhatsApp Business Platform en las variables del servicio.'});
+  if(!/^[a-z0-9_]{1,100}$/.test(d.templateName))return res.status(400).json({error:'Ingresá el nombre válido de una plantilla de WhatsApp aprobada.'});
+ }
+ const rows=d.channel==='email'
+  ? db.prepare("SELECT DISTINCT u.id AS user_id,u.email AS address FROM cards c JOIN users u ON u.id=c.user_id JOIN customer_profiles p ON p.user_id=u.id WHERE c.business_id=? AND c.status='active' AND p.email_marketing=1").all(business.id)
+  : db.prepare("SELECT DISTINCT u.id AS user_id,p.phone AS address FROM cards c JOIN users u ON u.id=c.user_id JOIN customer_profiles p ON p.user_id=u.id WHERE c.business_id=? AND c.status='active' AND p.whatsapp_marketing=1 AND p.phone IS NOT NULL AND p.phone<>''").all(business.id).filter(x=>/^\+?[1-9][0-9]{7,14}$/.test(x.address));
+ if(!rows.length)return res.status(400).json({error:'No hay clientes adheridos con autorización y datos válidos para este canal.'});
+ if(rows.length>500)return res.status(400).json({error:'La campaña supera el límite de 500 destinatarios por envío.'});
+ const id=getRandomUUID();
+ db.exec('BEGIN IMMEDIATE');try{
+  db.prepare('INSERT INTO campaigns(id,business_id,name,channel,subject,message,created_by,template_name) VALUES (?,?,?,?,?,?,?,?)').run(id,business.id,d.name.trim(),d.channel,d.subject.trim(),d.message.trim(),staff.id,d.templateName.trim());
+  const insert=db.prepare("INSERT INTO campaign_deliveries(campaign_id,user_id,status) VALUES (?,?, 'pending')");
+  for(const row of rows)insert.run(id,row.user_id);
+  db.exec('COMMIT');
+ }catch(error){db.exec('ROLLBACK');throw error;}
+ setImmediate(processCampaignQueue);
+ res.json({ok:true,queued:rows.length,total:rows.length});
 }));
-router.get('/api/profile',route(async(req,res)=>{const u=requireUser(req);const p=db.prepare('SELECT birthday,phone,email_marketing,whatsapp_marketing FROM customer_profiles WHERE user_id=?').get(u.id);res.json(p||{birthday:null,phone:null,email_marketing:0,whatsapp_marketing:0});}));
+router.get('/api/client-history',route(async(req,res)=>{
+ requireStaff(req);const number=String(req.query.number||'').trim().toUpperCase();
+ if(!/^[A-F0-9]{16}$/.test(number))return res.status(400).json({error:'Número de tarjeta inválido.'});
+ const card=db.prepare("SELECT id,user_id FROM cards WHERE card_number=? AND business_id=? AND status='active'").get(number,business.id);
+ if(!card)return res.status(404).json({error:'No encontramos una tarjeta activa con ese número.'});
+ const purchases=db.prepare('SELECT p.amount_minor,p.created_at,u.display_name AS staff_name FROM purchases p JOIN users u ON u.id=p.actor_id WHERE p.card_id=? AND p.business_id=? ORDER BY p.created_at DESC LIMIT 250').all(card.id,business.id);
+ res.json({purchases});
+}));
+router.get('/api/sales-day',route(async(req,res)=>{
+ requireStaff(req);const day=String(req.query.day||'');
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(day)||Number.isNaN(Date.parse(`${day}T12:00:00Z`))||new Date(`${day}T12:00:00Z`).toISOString().slice(0,10)!==day)return res.status(400).json({error:'Elegí una fecha válida.'});
+ const purchases=db.prepare("SELECT p.id,p.created_at,p.amount_minor,p.points_recorded,u.display_name,pd.gross_minor,pd.discount_minor,pd.percent,pd.benefit_name AS discount_name FROM purchases p LEFT JOIN purchase_discounts pd ON pd.purchase_id=p.id AND pd.business_id=p.business_id JOIN cards c ON c.id=p.card_id AND c.business_id=p.business_id JOIN users u ON u.id=c.user_id WHERE p.business_id=? AND date(p.created_at,'-3 hours')=? ORDER BY p.created_at DESC,p.rowid DESC").all(business.id,day);
+ const points=db.prepare("SELECT pp.purchase_id,pp.benefit_name,pp.points FROM purchase_points pp JOIN purchases p ON p.id=pp.purchase_id AND p.business_id=pp.business_id WHERE pp.business_id=? AND date(p.created_at,'-3 hours')=? ORDER BY pp.benefit_name").all(business.id,day);
+ const byPurchase=new Map();for(const point of points){if(!byPurchase.has(point.purchase_id))byPurchase.set(point.purchase_id,[]);byPurchase.get(point.purchase_id).push({name:point.benefit_name,points:point.points});}
+ res.json({purchases:purchases.map(({id,...row})=>({...row,points:byPurchase.get(id)||[]}))});
+}));
+router.get('/api/sales',route(async(req,res)=>{
+ requireStaff(req);const from=String(req.query.from||''),to=String(req.query.to||'');
+ const valid=d=>/^\d{4}-\d{2}-\d{2}$/.test(d)&&!Number.isNaN(Date.parse(`${d}T12:00:00Z`))&&new Date(`${d}T12:00:00Z`).toISOString().slice(0,10)===d;
+ if(!valid(from)||!valid(to)||from>to||(Date.parse(`${to}T00:00:00Z`)-Date.parse(`${from}T00:00:00Z`))/86400000>366)return res.status(400).json({error:'Elegí un rango válido de hasta un año.'});
+ const rows=db.prepare("SELECT date(created_at,'-3 hours') AS day,COUNT(*) AS purchases,COUNT(DISTINCT card_id) AS customers,SUM(amount_minor) AS total_minor FROM purchases WHERE business_id=? AND date(created_at,'-3 hours') BETWEEN ? AND ? GROUP BY date(created_at,'-3 hours') ORDER BY day DESC").all(business.id,from,to);
+ res.json({days:rows});
+}));
+// Images are resized and re-encoded in the browser, stored on the persistent database.
+function photoBytes(value) {
+ if(typeof value!=='string'||value.length>350000||!/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(value)) throw new Error('Revisá los datos ingresados.');
+ const bytes=Buffer.from(value,'base64');if(bytes.length<4||bytes.length>250000||bytes[0]!==255||bytes[1]!==216||bytes[bytes.length-2]!==255||bytes[bytes.length-1]!==217)throw new Error('Revisá los datos ingresados.');return bytes;
+}
+function sendPhoto(res,row){if(!row?.photo)return res.status(404).end();res.set('X-Content-Type-Options','nosniff');res.set('Cache-Control','private, no-store');res.type('image/jpeg').send(Buffer.from(row.photo));}
+router.get('/api/profile-photo',route(async(req,res)=>{const u=requireUser(req);sendPhoto(res,db.prepare('SELECT photo FROM user_photos WHERE user_id=?').get(u.id));}));
+router.post('/api/profile-photo',route(async(req,res)=>{const u=requireUser(req);const photo=photoBytes(req.body.photo);db.prepare('INSERT INTO user_photos(user_id,photo) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET photo=excluded.photo').run(u.id,photo);res.json({ok:true});}));
+router.get('/api/business-photo/:id',route(async(req,res)=>{requireUser(req);sendPhoto(res,db.prepare('SELECT photo FROM business_details WHERE business_id=?').get(req.params.id));}));
+router.post('/api/business-photo',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const photo=photoBytes(req.body.photo);db.prepare("INSERT INTO business_details(business_id,photo) VALUES (?,?) ON CONFLICT(business_id) DO UPDATE SET photo=excluded.photo").run(business.id,photo);res.json({ok:true});}));
+router.get('/api/profile',route(async(req,res)=>{const u=requireUser(req);const p=db.prepare('SELECT birthday,phone,email_marketing,whatsapp_marketing FROM customer_profiles WHERE user_id=?').get(u.id);res.json({name:u.display_name,email:u.email,has_photo:!!db.prepare('SELECT 1 FROM user_photos WHERE user_id=?').get(u.id),...(p||{birthday:null,phone:null,email_marketing:0,whatsapp_marketing:0})});}));
 router.post('/api/profile',route(async(req,res)=>{
  const u=requireUser(req),d=parse(req,schemas.profile);
+ if(d.name!==undefined && !d.name.trim())throw new Error('Revisá los datos ingresados.');
  if(d.birthday && (!/^\d{4}-\d{2}-\d{2}$/.test(d.birthday) || Number.isNaN(Date.parse(d.birthday)) || new Date(d.birthday).toISOString().slice(0,10)!==d.birthday))throw new Error('Fecha de cumpleaños inválida.');
  if(d.phone && !/^\+?[0-9]{7,15}$/.test(d.phone))throw new Error('Número de teléfono inválido.');
  if(d.whatsappMarketing&&!d.phone)throw new Error('Para WhatsApp ingresá un número válido.');
+ if(d.name!==undefined)db.prepare('UPDATE users SET display_name=? WHERE id=?').run(d.name.trim(),u.id);
  db.prepare('INSERT INTO customer_profiles(user_id,birthday,phone,email_marketing,whatsapp_marketing) VALUES (?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET birthday=excluded.birthday,phone=excluded.phone,email_marketing=excluded.email_marketing,whatsapp_marketing=excluded.whatsapp_marketing').run(u.id,d.birthday||null,d.phone||null,d.emailMarketing?1:0,d.whatsappMarketing?1:0);res.json({ok:true});
 }));
+
+let campaignQueueRunning=false;
+async function processCampaignQueue(){
+ if(campaignQueueRunning||!sendCampaign)return;campaignQueueRunning=true;
+ try{
+  while(true){
+   const row=db.prepare("SELECT d.campaign_id,d.user_id,c.business_id,c.channel,c.name,c.subject,c.message,c.template_name,u.email,p.phone,p.email_marketing,p.whatsapp_marketing,EXISTS(SELECT 1 FROM cards x WHERE x.business_id=c.business_id AND x.user_id=d.user_id AND x.status='active') AS joined FROM campaign_deliveries d JOIN campaigns c ON c.id=d.campaign_id JOIN users u ON u.id=d.user_id LEFT JOIN customer_profiles p ON p.user_id=u.id WHERE d.status='pending' ORDER BY c.created_at,d.user_id LIMIT 1").get();
+   if(!row)break;
+   const claim=db.prepare("UPDATE campaign_deliveries SET status='sending' WHERE campaign_id=? AND user_id=? AND status='pending'").run(row.campaign_id,row.user_id);if(!claim.changes)continue;
+   const consent=row.joined&&(row.channel==='email'?row.email_marketing===1:row.whatsapp_marketing===1&&/^\+?[1-9][0-9]{7,14}$/.test(row.phone||''));
+   if(!consent){db.prepare("UPDATE campaign_deliveries SET status='skipped' WHERE campaign_id=? AND user_id=? AND status='sending'").run(row.campaign_id,row.user_id);continue;}
+   let sent=false;
+   try{const result=await sendCampaign({channel:row.channel,name:row.name,subject:row.subject,message:row.message,templateName:row.template_name,recipients:[{address:row.channel==='email'?row.email:row.phone,record:()=>{}}]});sent=result.sent===1;}catch{}
+   db.prepare("UPDATE campaign_deliveries SET status=? WHERE campaign_id=? AND user_id=? AND status='sending'").run(sent?'sent':'failed',row.campaign_id,row.user_id);
+   await new Promise(resolve=>setTimeout(resolve,750));
+  }
+ }finally{campaignQueueRunning=false;}
+}
+if(sendCampaign){db.prepare("UPDATE campaign_deliveries SET status='failed' WHERE status='sending'").run();setInterval(()=>{void processCampaignQueue();},5000).unref();setImmediate(processCampaignQueue);}
 
 app.use(router);
 app.listen(port,config.host || '127.0.0.1',()=>console.log(`Club iniciado en el puerto ${port}.`));

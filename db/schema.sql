@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS programs (
 CREATE TABLE IF NOT EXISTS purchases (
  id TEXT PRIMARY KEY, business_id TEXT NOT NULL, card_id TEXT NOT NULL, program_id TEXT NOT NULL,
  actor_id TEXT NOT NULL REFERENCES users(id), amount_minor INTEGER NOT NULL CHECK(amount_minor > 0),
- idempotency_key TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ idempotency_key TEXT NOT NULL, points_recorded INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
  UNIQUE(business_id,idempotency_key), FOREIGN KEY(card_id,business_id) REFERENCES cards(id,business_id),
  FOREIGN KEY(program_id,business_id) REFERENCES programs(id,business_id)
 );

@@ -28,7 +28,10 @@ CREATE TABLE IF NOT EXISTS extra_rewards (
  FOREIGN KEY(benefit_id,business_id) REFERENCES extra_benefits(id,business_id),
  CHECK((status='available' AND redeemed_by IS NULL AND redeemed_at IS NULL) OR (status='redeemed' AND redeemed_by IS NOT NULL AND redeemed_at IS NOT NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS extra_period_once ON extra_rewards(card_id,benefit_id,period_key) WHERE period_key IS NOT NULL;
+-- El límite se controla por transacción; el índice anterior impedía más de un uso por período.
+DROP INDEX IF EXISTS extra_period_once;
+CREATE INDEX IF NOT EXISTS extra_period_lookup ON extra_rewards(card_id,benefit_id,period_key) WHERE period_key IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS extra_reward_purchase_once ON extra_rewards(card_id,benefit_id,purchase_id,period_key) WHERE period_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS campaigns (
  id TEXT PRIMARY KEY, business_id TEXT NOT NULL REFERENCES businesses(id), name TEXT NOT NULL,
  channel TEXT NOT NULL CHECK(channel IN ('email','whatsapp')), subject TEXT NOT NULL, message TEXT NOT NULL,
@@ -42,4 +45,36 @@ CREATE TABLE IF NOT EXISTS business_settings (
 CREATE TABLE IF NOT EXISTS benefit_month_days (
  benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id) ON DELETE CASCADE,
  day_of_month INTEGER NOT NULL CHECK(day_of_month BETWEEN 1 AND 31)
+);
+
+CREATE TABLE IF NOT EXISTS campaign_deliveries (
+ campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+ user_id TEXT NOT NULL REFERENCES users(id), status TEXT NOT NULL CHECK(status IN ('pending','sending','sent','failed','skipped')),
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(campaign_id,user_id)
+);
+
+-- Histórico por compra; se guarda el nombre vigente aunque el programa cambie.
+CREATE TABLE IF NOT EXISTS purchase_points (
+ purchase_id TEXT NOT NULL REFERENCES purchases(id), business_id TEXT NOT NULL REFERENCES businesses(id),
+ benefit_id TEXT NOT NULL, benefit_name TEXT NOT NULL, points INTEGER NOT NULL CHECK(points >= 0),
+ PRIMARY KEY(purchase_id,benefit_id),
+ FOREIGN KEY(benefit_id,business_id) REFERENCES extra_benefits(id,business_id)
+);
+
+-- Por defecto cumpleaños aplica solo el día; opción de mes para nuevos beneficios.
+CREATE TABLE IF NOT EXISTS benefit_birthday_periods (
+ benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id) ON DELETE CASCADE,
+ period TEXT NOT NULL CHECK(period IN ('day','month'))
+);
+
+CREATE TABLE IF NOT EXISTS purchase_discounts (
+ purchase_id TEXT PRIMARY KEY REFERENCES purchases(id), business_id TEXT NOT NULL REFERENCES businesses(id),
+ benefit_id TEXT NOT NULL, benefit_name TEXT NOT NULL, percent INTEGER NOT NULL CHECK(percent BETWEEN 1 AND 99),
+ gross_minor INTEGER NOT NULL CHECK(gross_minor>0), discount_minor INTEGER NOT NULL CHECK(discount_minor>=0),
+ FOREIGN KEY(benefit_id,business_id) REFERENCES extra_benefits(id,business_id)
+);
+
+CREATE TABLE IF NOT EXISTS benefit_usage_limits (
+ benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id) ON DELETE CASCADE,
+ max_per_day INTEGER NOT NULL CHECK(max_per_day BETWEEN 0 AND 1000)
 );

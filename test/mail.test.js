@@ -41,12 +41,12 @@ test('envía enlaces de verificación usando SMTP autenticado y TLS', async () =
     const port=reservation.address().port;
     await new Promise(ok=>reservation.close(ok));
     const env={...process.env,NODE_ENV:'production',CLUB_OWNER_EMAIL:'client@example.test',CLUB_PORT:String(port),CLUB_ORIGIN:'https://club.example.test',CLUB_DATABASE_PATH:join(dir,'db.sqlite'),SMTP_HOST:'localhost',SMTP_PORT:String(smtp.address().port),SMTP_SECURE:'true',SMTP_USER:'test',SMTP_PASSWORD:'test',SMTP_FROM:'club@example.test',NODE_EXTRA_CA_CERTS:cert};
-    const app=spawn(process.execPath,[resolve('src/server.js')],{env,stdio:['ignore','pipe','pipe']});
+    const app=spawn(process.execPath,[resolve('src/server.js')],{env,stdio:['ignore','pipe','pipe']});let appErrors='';app.stderr.on('data',chunk=>{appErrors+=chunk.toString()});
     const base=`http://127.0.0.1:${port}`;
     try {
       let ready=false;
       for(let i=0;i<100;i++){try{if((await fetch(base)).ok){ready=true;break}}catch{} await new Promise(ok=>setTimeout(ok,50));}
-      assert.ok(ready,'El servidor no inició');
+      assert.ok(ready,`El servidor no inició: ${appErrors}`);
       const post=async(path,body,cookie)=>{const response=await fetch(base+path,{method:'POST',headers:{'content-type':'application/json',origin:env.CLUB_ORIGIN,...(cookie?{cookie}:{})},body:JSON.stringify(body)});return {response,body:await response.json(),cookie:response.headers.get('set-cookie')?.split(';')[0]}};
       message='';
       const registered=await post('/api/register',{name:'Cliente',email:'client@example.test',password:'clave-segura-123'});
