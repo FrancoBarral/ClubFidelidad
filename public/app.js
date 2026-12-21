@@ -173,17 +173,19 @@ $('campaign').addEventListener('submit',async e=>{e.preventDefault();try{const f
 $('base-enabled').addEventListener('change',async e=>{try{await api('/api/base-setting',{enabled:e.target.checked});message('Programa inicial actualizado.')}catch(err){e.target.checked=!e.target.checked;message(err.message,true)}});
 
 let scanStream=null, scanActive=false, scanGeneration=0;
-function stopScanner(){scanGeneration++;scanActive=false;if(scanStream)for(const track of scanStream.getTracks())track.stop();scanStream=null;$('scan-video').srcObject=null;$('scanner').hidden=true;}
+function stopScanner(){const wasOpen=!$('scanner').hidden;scanGeneration++;scanActive=false;if(scanStream)for(const track of scanStream.getTracks())track.stop();scanStream=null;$('scan-video').srcObject=null;$('scanner').hidden=true;document.body.classList.remove('scanner-open');if(wasOpen&&document.visibilityState==='visible')$('scan-start').focus();}
 $('scan-stop').addEventListener('click',stopScanner);
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('scanner').hidden)stopScanner();});
 window.addEventListener('pagehide',stopScanner);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopScanner();});
 $('scan-start').addEventListener('click',async()=>{
  stopScanner();const generation=scanGeneration;const video=$('scan-video');
  try{
   if(!navigator.mediaDevices?.getUserMedia || typeof window.jsQR!=='function')throw new Error('No se puede abrir el lector. Ingresá el número de tarjeta.');
+  $('scanner').hidden=false;document.body.classList.add('scanner-open');$('scan-status').textContent='Esperando acceso a la cámara…';$('scan-stop').focus();
   const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
   if(generation!==scanGeneration){for(const track of stream.getTracks())track.stop();return;}
-  scanStream=stream;$('scanner').hidden=false;video.srcObject=stream;await video.play();
+  scanStream=stream;video.srcObject=stream;await video.play();$('scan-status').textContent='Apuntá al código QR de la tarjeta.';
   if(generation!==scanGeneration)return;
   scanActive=true;const canvas=document.createElement('canvas');const ctx=canvas.getContext('2d',{willReadFrequently:true});
   if(!ctx)throw new Error('No se pudo iniciar el lector. Ingresá el número de tarjeta.');
