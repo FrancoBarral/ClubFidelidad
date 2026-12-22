@@ -36,3 +36,7 @@ El panel permite enviar campañas por correo con el SMTP configurado. La audienc
 Para WhatsApp se requiere una cuenta de **WhatsApp Business Platform / Meta Cloud API** con un número y una plantilla de marketing aprobada. Cargá `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_API_VERSION` y `WHATSAPP_LANGUAGE` en Environment del servicio Render; el token se guarda allí como secreto. La aplicación envía solamente a clientes adheridos con teléfono válido y consentimiento WhatsApp activo. La pantalla solicita el nombre aprobado y sus valores variables en el orden definido por la plantilla. Una cuenta de WhatsApp personal por sí sola no permite envíos automáticos.
 
 El detalle de compras por cliente y el resumen de ventas por día consultan únicamente compras registradas mediante la tarjeta de fidelidad; no reemplazan ni pretenden ser un sistema de caja o facturación.
+
+## Google Maps (opcional)
+
+Para habilitar el mapa, configurá `GOOGLE_MAPS_BROWSER_KEY` en Environment del Web Service. Es una clave de navegador: se envía al cliente y no puede considerarse secreta. En Google Cloud activá Maps JavaScript API, vinculá una cuenta de facturación y restringí la clave a esa API y a los orígenes web autorizados (la URL de Render y, si corresponde, el dominio propio y localhost). Revisá las cuotas y precios de Google Maps. Sin clave, las búsquedas y tarjetas funcionan y el mapa informa que aún no está configurado. No guardes claves de servidor en esta variable.

@@ -78,3 +78,8 @@ CREATE TABLE IF NOT EXISTS benefit_usage_limits (
  benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id) ON DELETE CASCADE,
  max_per_day INTEGER NOT NULL CHECK(max_per_day BETWEEN 0 AND 1000)
 );
+
+CREATE TABLE IF NOT EXISTS benefit_discount_caps (benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id) ON DELETE CASCADE, cap_minor INTEGER NOT NULL CHECK(cap_minor > 0));
+
+CREATE TABLE IF NOT EXISTS benefit_first_purchase (benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS purchase_discount_rewards (purchase_id TEXT PRIMARY KEY REFERENCES purchases(id), reward_id TEXT NOT NULL REFERENCES extra_rewards(id));

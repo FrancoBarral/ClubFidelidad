@@ -24,6 +24,7 @@ export function applyBenefits(db, {businessId,cardId,purchaseId,amountMinor,now 
  const benefits=db.prepare('SELECT b.*, d.day_of_month, bp.period AS birthday_period FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at,b.id').all(businessId);
  let awarded=0;
  for(const b of benefits){
+   if(db.prepare('SELECT 1 FROM benefit_first_purchase WHERE benefit_id=?').get(b.id))continue;
    if(eligibilityAmountMinor < b.minimum_minor) continue;
    const temporal=['weekday','month','birthday'].includes(b.kind);
    const period=temporalPeriod(b,birthday,now);

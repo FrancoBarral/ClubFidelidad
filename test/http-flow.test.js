@@ -43,12 +43,23 @@ test('registro, adhesión, compra, sesión y autorización funcionan por HTTP', 
     const business = businesses.body.businesses.find(x => x.name === 'Charcutería Barral');
     assert.ok(business);
     assert.equal((await request('/api/appearance',{name:'Charcutería Barral',theme:'forest',address:'Calle 123'},client.cookie)).response.status,400);
-    assert.equal((await request('/api/appearance',{name:'Charcutería Barral',theme:'forest',address:'Calle 123'},staff.cookie)).response.status,200);
+    assert.equal((await request('/api/appearance',{name:'Charcutería Barral',theme:'forest',address:'Calle 123',category:'Alimentos y bebidas',latitude:-34.6,longitude:-58.4},staff.cookie)).response.status,200);
     const photo='/9j/2Q==';
+    assert.equal((await request('/api/business-banner',{photo},client.cookie)).response.status,400);
+    assert.equal((await request('/api/business-banner',{photo:'invalido'},staff.cookie)).response.status,400);
+    assert.equal((await request('/api/business-banner',{photo},staff.cookie)).response.status,200);
+    assert.equal((await request('/api/card-theme',{theme:'sage'},client.cookie)).response.status,400);
+    assert.equal((await request('/api/card-theme',{theme:'invalid'},staff.cookie)).response.status,400);
+    assert.equal((await request('/api/card-theme',{theme:'sage'},staff.cookie)).response.status,200);
+    assert.equal((await fetch(base+'/api/business-banner/'+business.id,{headers:{cookie:client.cookie}})).status,200);
+    assert.equal((await request('/api/business-banner-remove',{},client.cookie)).response.status,400);
+    assert.equal((await request('/api/business-banner-remove',{},staff.cookie)).response.status,200);
+    assert.equal((await fetch(base+'/api/business-banner/'+business.id,{headers:{cookie:client.cookie}})).status,404);
     assert.equal((await request('/api/business-photo',{photo},client.cookie)).response.status,400);
     assert.equal((await request('/api/business-photo',{photo},staff.cookie)).response.status,200);
     const updated=(await request('/api/businesses',null,client.cookie)).body.businesses.find(x=>x.id===business.id);
-    assert.equal(updated.address,'Calle 123');assert.equal(updated.has_photo,1);
+    assert.equal(updated.address,'Calle 123');assert.equal(updated.category,'Alimentos y bebidas');assert.equal(updated.latitude,-34.6);assert.equal(updated.longitude,-58.4);assert.equal(updated.has_photo,1);
+    assert.equal((await request('/api/appearance',{name:'Charcutería Barral',theme:'forest',address:'Calle 123',latitude:-34.6,longitude:null},staff.cookie)).response.status,400);
     const picture=await fetch(base+'/api/business-photo/'+business.id,{headers:{cookie:client.cookie}});assert.equal(picture.status,200);assert.equal(picture.headers.get('x-content-type-options'),'nosniff');
     assert.equal((await request('/api/profile-photo',{photo:'invalido'},client.cookie)).response.status,400);
     assert.equal((await request('/api/profile-photo',{photo},client.cookie)).response.status,200);
@@ -59,7 +70,6 @@ test('registro, adhesión, compra, sesión y autorización funcionan por HTTP', 
     assert.ok(me.body.card.number);
     assert.equal((await request('/api/business-data', null, client.cookie)).response.status, 400);
     assert.equal((await request('/api/purchase', { number: me.body.card.number, amountMinor: 500, key: randomUUID() }, client.cookie)).response.status, 400);
-    assert.equal((await request('/api/config', { target:8, minimumMinor:2000, reward:'Premio de sellos' }, staff.cookie)).response.status, 200);
     const points = {name:'Puntos Barral',kind:'points',reward:'Premio por puntos',target:10,minimumMinor:0,pointsStepMinor:100,weekday:1,month:1,dayOfMonth:15};
     assert.equal((await request('/api/benefit', points, staff.cookie)).response.status, 200);
     assert.equal((await request('/api/benefit', {...points,name:'Día 15',kind:'monthday'}, staff.cookie)).response.status, 200);
@@ -68,6 +78,11 @@ test('registro, adhesión, compra, sesión y autorización funcionan por HTTP', 
     assert.equal((await request('/api/benefit', {...points,name:'Descuento de hoy',kind:'monthday',reward:'10% de descuento',dayOfMonth:day,minimumMinor:1000}, staff.cookie)).response.status,200);
     let preview=(await request('/api/lookup',{number:me.body.card.number},staff.cookie)).body;
     assert.ok(preview.promotions.some(x=>x.name==='Descuento de hoy'&&x.reward==='10% de descuento'&&x.minimum_minor===1000));
+    const promoId=preview.promotions.find(x=>x.name==='Descuento de hoy').id;
+    assert.equal((await request('/api/benefit-discount-cap',{id:promoId,capMinor:150},client.cookie)).response.status,400);
+    assert.equal((await request('/api/benefit-discount-cap',{id:promoId,capMinor:150},staff.cookie)).response.status,200);
+    assert.equal((await request('/api/lookup',{number:me.body.card.number},staff.cookie)).body.promotions.find(x=>x.id===promoId).discount_cap_minor,150);
+    assert.equal((await request('/api/benefit-discount-cap',{id:promoId,capMinor:null},staff.cookie)).response.status,200);
     const key = randomUUID();
     const purchase = { number: me.body.card.number, amountMinor: 500, key };
     assert.equal((await request('/api/purchase', purchase, staff.cookie, 'https://malicioso.example')).response.status, 403);
@@ -90,11 +105,10 @@ test('registro, adhesión, compra, sesión y autorización funcionan por HTTP', 
     assert.deepEqual(dayBody.purchases[0].points,[{name:'Puntos Barral',points:5}]);
     assert.equal((await fetch(base+`/api/sales-day?day=${localDay}`,{headers:{cookie:client.cookie}})).status,400);
     let account = (await request('/api/me', null, client.cookie)).body;
-    assert.equal(account.card.progress, 0, 'el mínimo de sellos no debe impedir sumar puntos');
+    assert.equal(account.card.progress, 0, 'el programa inicial no acumula sellos en compras nuevas');
     assert.equal(account.card.extras.find(x => x.name === 'Puntos Barral').balance, 5);
     assert.equal(account.card.extras.find(x => x.name === 'Puntos Barral').points_step_minor, 100);
     assert.equal(account.card.extras.find(x => x.name === 'Día 15').day_of_month, 15);
-    assert.equal((await request('/api/base-setting', {enabled:false}, staff.cookie)).response.status, 200);
     account = (await request('/api/me', null, client.cookie)).body;
     assert.equal(account.baseEnabled, false);
     const lookup = await request('/api/lookup', {number:me.body.card.number}, staff.cookie);
@@ -109,10 +123,10 @@ test('registro, adhesión, compra, sesión y autorización funcionan por HTTP', 
     const qualified=await request('/api/purchase',{number:me.body.card.number,amountMinor:1000,key:randomUUID()},staff.cookie);
     assert.equal(qualified.response.status,200);
     assert.equal(qualified.body.rewardCreated,true);
-    assert.ok(qualified.body.card.rewards.some(x=>x.description==='10% de descuento'));
-    assert.equal(qualified.body.card.promotions.some(x=>x.name==='Descuento de hoy'),false);
+    assert.ok(qualified.body.card.promotions.some(x=>x.reward==='10% de descuento'&&x.reward_id));
+    assert.equal(qualified.body.card.promotions.some(x=>x.name==='Descuento de hoy'&&!x.reward_id),false);
     const again=await request('/api/purchase',{number:me.body.card.number,amountMinor:1000,key:randomUUID()},staff.cookie);
-    assert.equal(again.body.card.rewards.filter(x=>x.description==='10% de descuento').length,1);
+    assert.equal(again.body.card.promotions.filter(x=>x.reward==='10% de descuento'&&x.reward_id).length,1);
     assert.equal((await request('/api/benefit',{...points,name:'Descuento 20',kind:'monthday',reward:'20% de descuento',dayOfMonth:day,minimumMinor:1000},staff.cookie)).response.status,200);
     const promo=(await request('/api/lookup',{number:me.body.card.number},staff.cookie)).body.promotions.find(x=>x.name==='Descuento 20');
     assert.equal(promo.percent,20);const discounted={number:me.body.card.number,amountMinor:4000,key:randomUUID(),discountBenefitId:promo.id};
@@ -127,6 +141,19 @@ test('registro, adhesión, compra, sesión y autorización funcionan por HTTP', 
     assert.equal(second.body.card.promotions.some(x=>x.id===promo.id),false);
     const over=await request('/api/purchase',{...discounted,key:randomUUID()},staff.cookie);
     assert.equal(over.response.status,400);
+
+    assert.equal((await request('/api/benefit-discount-cap',{id:pointId,capMinor:300},staff.cookie)).response.status,400); // El premio de puntos actual no es porcentual.
+    assert.equal((await request('/api/benefit',{...points,name:'Bienvenida',kind:'first_purchase',reward:'50% de descuento',discountCapMinor:500},staff.cookie)).response.status,200);
+    assert.equal((await request('/api/lookup',{number:me.body.card.number},staff.cookie)).body.promotions.some(x=>x.name==='Bienvenida'),false);
+    const newcomer=await request('/api/register',{name:'Nuevo',email:'nuevo@example.test',password:'clave-segura-789'});
+    assert.equal((await request('/api/join',{businessId:business.id},newcomer.cookie)).response.status,200);
+    const newCard=(await request('/api/me',null,newcomer.cookie)).body.card.number;
+    const welcome=(await request('/api/lookup',{number:newCard},staff.cookie)).body.promotions.find(x=>x.name==='Bienvenida');
+    assert.equal(welcome.discount_cap_minor,500);
+    const firstBuy=await request('/api/purchase',{number:newCard,amountMinor:2000,key:randomUUID(),discountBenefitId:welcome.id},staff.cookie);
+    assert.equal(firstBuy.response.status,200);assert.equal(firstBuy.body.discountMinor,500);assert.equal(firstBuy.body.totalMinor,1500);
+    assert.equal((await request('/api/lookup',{number:newCard},staff.cookie)).body.promotions.some(x=>x.id===welcome.id),false);
+    assert.equal((await request('/api/purchase',{number:newCard,amountMinor:2000,key:randomUUID(),discountBenefitId:welcome.id},staff.cookie)).response.status,400);
 
     const other = businesses.body.businesses.find(x => x.name === 'Café del Barrio (demo)');
     assert.equal((await request('/api/join', { businessId: other.id }, client.cookie)).response.status, 200);
