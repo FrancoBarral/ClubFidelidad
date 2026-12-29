@@ -83,3 +83,13 @@ CREATE TABLE IF NOT EXISTS benefit_discount_caps (benefit_id TEXT PRIMARY KEY RE
 
 CREATE TABLE IF NOT EXISTS benefit_first_purchase (benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS purchase_discount_rewards (purchase_id TEXT PRIMARY KEY REFERENCES purchases(id), reward_id TEXT NOT NULL REFERENCES extra_rewards(id));
+
+-- Las condiciones adicionales son opcionales y no modifican los beneficios existentes.
+CREATE TABLE IF NOT EXISTS benefit_schedule (
+ benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id) ON DELETE CASCADE,
+ starts_on TEXT, ends_on TEXT, weekdays INTEGER NOT NULL DEFAULT 127 CHECK(weekdays BETWEEN 1 AND 127),
+ CHECK(starts_on IS NULL OR ends_on IS NULL OR starts_on <= ends_on)
+);
+
+-- Conserva referencias históricas al eliminar un beneficio de la gestión activa.
+CREATE TABLE IF NOT EXISTS benefit_deleted (benefit_id TEXT PRIMARY KEY REFERENCES extra_benefits(id), deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);

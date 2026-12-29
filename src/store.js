@@ -1,4 +1,4 @@
-import { applyBenefits, temporalPeriod, usageAvailability } from './extras.js';
+import { applyBenefits, temporalPeriod, usageAvailability, scheduleAllows } from './extras.js';
 import { discountPercent,discountAmount } from './discounts.js';
 /** Operaciones transaccionales internas. El llamador debe proporcionar identidad verificada. */
 function identifier(value) {
@@ -45,7 +45,8 @@ export function purchase(db, { actorId, businessId, cardId, programId, amountMin
       const first=b&&!!db.prepare('SELECT 1 FROM benefit_first_purchase WHERE benefit_id=?').get(b.id);
       const hasPurchases=first&&!!db.prepare('SELECT 1 FROM purchases p JOIN cards old ON old.id=p.card_id WHERE old.user_id=(SELECT user_id FROM cards WHERE id=?) AND p.business_id=? LIMIT 1').get(cardId,businessId);
       const period=first?'first_purchase':b&&temporalPeriod(b,birthday);const percent=b&&discountPercent(b.reward);
-      if(!period||!percent||amountMinor<b.minimum_minor||(first?hasPurchases:!usageAvailability(db,cardId,b.id,period).allowed))throw new Error('El descuento ya no está disponible o no cumple las condiciones.');
+      const schedule=b&&db.prepare('SELECT starts_on,ends_on,weekdays FROM benefit_schedule WHERE benefit_id=?').get(b.id);
+      if(!period||!percent||!scheduleAllows(schedule)||amountMinor<b.minimum_minor||(first?hasPurchases:!usageAvailability(db,cardId,b.id,period).allowed))throw new Error('El descuento ya no está disponible o no cumple las condiciones.');
       const cap=db.prepare('SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=?').get(b.id)?.cap_minor;const value=Math.min(discountAmount(amountMinor,percent),cap??Infinity);if(value>=amountMinor)throw new Error('El descuento ya no está disponible o no cumple las condiciones.');
       discount={id:b.id,name:b.name,percent,value,period,first};
     }

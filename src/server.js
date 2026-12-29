@@ -10,13 +10,15 @@ import { readFileSync } from 'node:fs';
 import { openDatabase } from './database.js';
 import { purchase, redeem } from './store.js';
 import { discountPercent } from './discounts.js';
-import { redeemExtra, temporalPeriod, usageAvailability } from './extras.js';
+import { redeemExtra, temporalPeriod, usageAvailability, scheduleAllows } from './extras.js';
 import { checkLoginLimit } from './login-limit.js';
 import { loadConfig, assertStorage } from './config.js';
 import { createMailer } from './mail.js';
 import { createCampaignSender } from './campaigns.js';
 import { issueToken, consumeToken } from './account-tokens.js';
 import { isIP } from 'node:net';
+import { googleWalletConfig, googleWalletLink } from './wallet-google.js';
+import { businessMetrics } from './metrics.js';
 
 const config = loadConfig();
 assertStorage(config);
@@ -55,7 +57,7 @@ const schemas = {
  lookup: iv.object({number:string(32)}).strict(),
  buy: iv.object({number:string(32),amountMinor:iv.number().int().min(1).max(10000000000),key:iv.string().uuid(),discountBenefitId:iv.string().uuid().optional(),discountRewardId:iv.string().uuid().optional()}).strict(),
  redeem: iv.object({rewardId:iv.string().uuid()}).strict(),
- benefit: iv.object({name:string(80),kind:iv.enum(['stamps','points','weekday','month','monthday','birthday','birthday_month','first_purchase']),reward:string(160),target:iv.number().int().min(1).max(100000),minimumMinor:iv.number().int().min(0).max(10000000000),pointsStepMinor:iv.number().int().min(1).max(10000000000),weekday:iv.number().int().min(0).max(6),month:iv.number().int().min(1).max(12),dayOfMonth:iv.number().int().min(1).max(31),maxPerDay:iv.number().int().min(0).max(1000).optional(),discountCapMinor:iv.number().int().min(1).max(10000000000).nullable().optional()}).strict(),
+ benefit: iv.object({name:string(80),kind:iv.enum(['stamps','points','weekday','month','monthday','birthday','birthday_month','first_purchase']),reward:string(160),target:iv.number().int().min(1).max(100000),minimumMinor:iv.number().int().min(0).max(10000000000),pointsStepMinor:iv.number().int().min(1).max(10000000000),weekday:iv.number().int().min(0).max(6),month:iv.number().int().min(1).max(12),dayOfMonth:iv.number().int().min(1).max(31),maxPerDay:iv.number().int().min(0).max(1000).optional(),discountCapMinor:iv.number().int().min(1).max(10000000000).nullable().optional(),startsOn:iv.string().nullable().optional(),endsOn:iv.string().nullable().optional(),weekdays:iv.number().int().min(1).max(127).optional()}).strict(),
  appearance: iv.object({name:string(80),theme:iv.enum(['forest','terracotta','sage']),address:iv.string().max(200).optional(),category:iv.string().max(60).optional(),latitude:iv.number().min(-90).max(90).nullable().optional(),longitude:iv.number().min(-180).max(180).nullable().optional()}).strict(),
  baseSetting: iv.object({enabled:iv.boolean()}).strict(),
  toggle: iv.object({id:iv.string().uuid(),active:iv.boolean()}).strict(),
@@ -99,7 +101,7 @@ function cardInfo(userId) {
  const rewards=db.prepare('SELECT id,description,status,created_at FROM rewards WHERE card_id=? AND business_id=? ORDER BY created_at DESC').all(card.id,business.id);
  const history=db.prepare('SELECT amount_minor,created_at FROM purchases WHERE card_id=? AND business_id=? ORDER BY rowid DESC LIMIT 20').all(card.id,business.id);
  const extraRewards=db.prepare('SELECT id,description,status,created_at FROM extra_rewards WHERE card_id=? AND business_id=? ORDER BY created_at DESC').all(card.id,business.id);
- const extras=db.prepare("SELECT b.name,CASE WHEN EXISTS(SELECT 1 FROM benefit_first_purchase fp WHERE fp.benefit_id=b.id) THEN 'first_purchase' WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,d.day_of_month,ul.max_per_day,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor,COALESCE(p.balance,0) AS balance FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id LEFT JOIN extra_progress p ON p.benefit_id=b.id AND p.card_id=? WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at").all(card.id,business.id);
+ const extras=db.prepare("SELECT b.name,CASE WHEN EXISTS(SELECT 1 FROM benefit_first_purchase fp WHERE fp.benefit_id=b.id) THEN 'first_purchase' WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,d.day_of_month,ul.max_per_day,(SELECT starts_on FROM benefit_schedule WHERE benefit_id=b.id) AS starts_on,(SELECT ends_on FROM benefit_schedule WHERE benefit_id=b.id) AS ends_on,COALESCE((SELECT weekdays FROM benefit_schedule WHERE benefit_id=b.id),127) AS weekdays,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor,COALESCE(p.balance,0) AS balance FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id LEFT JOIN extra_progress p ON p.benefit_id=b.id AND p.card_id=? WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at").all(card.id,business.id);
  return {number:card.card_number,progress,target:p.target,reward:p.reward,baseMinimum:p.minimum_minor,rewards:[...rewards,...extraRewards],history,extras};
 }
 function lookup(number) {
@@ -109,12 +111,12 @@ function lookup(number) {
  const rewards=db.prepare("SELECT id,description FROM rewards WHERE card_id=? AND business_id=? AND status='available' ORDER BY created_at").all(card.id,business.id);
  const more=db.prepare("SELECT id,description FROM extra_rewards WHERE card_id=? AND business_id=? AND status='available' ORDER BY created_at").all(card.id,business.id);
  const enabled=false;
- const extras=db.prepare("SELECT b.name,CASE WHEN EXISTS(SELECT 1 FROM benefit_first_purchase fp WHERE fp.benefit_id=b.id) THEN 'first_purchase' WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,d.day_of_month,ul.max_per_day,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor,COALESCE(p.balance,0) AS balance FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id LEFT JOIN extra_progress p ON p.benefit_id=b.id AND p.card_id=? WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at").all(card.id,business.id);
+ const extras=db.prepare("SELECT b.name,CASE WHEN EXISTS(SELECT 1 FROM benefit_first_purchase fp WHERE fp.benefit_id=b.id) THEN 'first_purchase' WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,d.day_of_month,ul.max_per_day,(SELECT starts_on FROM benefit_schedule WHERE benefit_id=b.id) AS starts_on,(SELECT ends_on FROM benefit_schedule WHERE benefit_id=b.id) AS ends_on,COALESCE((SELECT weekdays FROM benefit_schedule WHERE benefit_id=b.id),127) AS weekdays,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor,COALESCE(p.balance,0) AS balance FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id LEFT JOIN extra_progress p ON p.benefit_id=b.id AND p.card_id=? WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at").all(card.id,business.id);
  const birthday=db.prepare('SELECT p.birthday FROM cards c LEFT JOIN customer_profiles p ON p.user_id=c.user_id WHERE c.id=? AND c.business_id=?').get(card.id,business.id)?.birthday;
  const temporal=db.prepare("SELECT b.id,b.name,b.kind,b.reward,b.minimum_minor,b.weekday,b.month,d.day_of_month,bp.period AS birthday_period,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id WHERE b.business_id=? AND b.active=1 AND b.kind IN ('weekday','month','birthday') AND NOT EXISTS(SELECT 1 FROM benefit_first_purchase fp WHERE fp.benefit_id=b.id) ORDER BY b.created_at").all(business.id);
- const promotions=temporal.filter(b=>{const period=temporalPeriod(b,birthday);return period&&usageAvailability(db,card.id,b.id,period).allowed}).map(b=>({id:b.id,name:b.name,reward:b.reward,minimum_minor:b.minimum_minor,discount_cap_minor:b.discount_cap_minor,percent:discountPercent(b.reward)}));
+ const promotions=temporal.filter(b=>{const period=temporalPeriod(b,birthday);const schedule=db.prepare('SELECT starts_on,ends_on,weekdays FROM benefit_schedule WHERE benefit_id=?').get(b.id);return scheduleAllows(schedule)&&period&&usageAvailability(db,card.id,b.id,period).allowed}).map(b=>({id:b.id,name:b.name,reward:b.reward,minimum_minor:b.minimum_minor,discount_cap_minor:b.discount_cap_minor,percent:discountPercent(b.reward)}));
  const hasPurchases=!!db.prepare('SELECT 1 FROM purchases p JOIN cards old ON old.id=p.card_id WHERE old.user_id=(SELECT user_id FROM cards WHERE id=?) AND p.business_id=? LIMIT 1').get(card.id,business.id);
- if(!hasPurchases){const first=db.prepare("SELECT b.id,b.name,b.reward,b.minimum_minor,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor FROM extra_benefits b JOIN benefit_first_purchase fp ON fp.benefit_id=b.id WHERE b.business_id=? AND b.active=1").all(business.id);for(const b of first)promotions.push({...b,percent:discountPercent(b.reward)});}
+ if(!hasPurchases){const first=db.prepare("SELECT b.id,b.name,b.reward,b.minimum_minor,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor FROM extra_benefits b JOIN benefit_first_purchase fp ON fp.benefit_id=b.id WHERE b.business_id=? AND b.active=1").all(business.id);for(const b of first)if(scheduleAllows(db.prepare('SELECT starts_on,ends_on,weekdays FROM benefit_schedule WHERE benefit_id=?').get(b.id)))promotions.push({...b,percent:discountPercent(b.reward)});}
  const discountRewards=db.prepare("SELECT r.id AS reward_id,b.id AS benefit_id,b.name,r.description AS reward,b.minimum_minor,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor FROM extra_rewards r JOIN extra_benefits b ON b.id=r.benefit_id AND b.business_id=r.business_id WHERE r.card_id=? AND r.business_id=? AND r.status='available'").all(card.id,business.id).filter(b=>discountPercent(b.reward)).map(b=>({...b,id:b.reward_id,percent:discountPercent(b.reward)}));
  const discountIds=new Set(discountRewards.map(r=>r.reward_id));
  return {id:card.id,number:card.card_number,name:card.display_name,stamps,target:p.target,baseEnabled:enabled,extras,promotions:[...promotions,...discountRewards],rewards:[...rewards,...more.filter(r=>!discountIds.has(r.id))]};
@@ -146,8 +148,10 @@ router.get('/style.css',(_req,res)=>res.type('css').send(css));
 router.get('/favicon.svg',(_req,res)=>res.type('image/svg+xml').send(favicon));
 router.get('/app.js',(_req,res)=>res.type('js').send(js));
 router.get('/qr-reader.js',(_req,res)=>res.type('js').send(qrReader));
+router.get('/api/wallet/status',route(async(req,res)=>{requireUser(req);res.set('Cache-Control','no-store');res.json({google:!!googleWalletConfig(),apple:false});}));
+router.post('/api/wallet/google',route(async(req,res)=>{const u=requireUser(req),wallet=googleWalletConfig();res.set('Cache-Control','no-store');if(!wallet)return res.status(503).json({error:'Google Wallet todavía no está configurado.'});const card=db.prepare("SELECT c.id,c.card_number,b.name AS business_name FROM cards c JOIN businesses b ON b.id=c.business_id WHERE c.user_id=? AND c.business_id=? AND c.status='active'").get(u.id,business.id);if(!card)return res.status(404).json({error:'No encontramos una tarjeta activa.'});const origin=config.origins[0];res.json({url:googleWalletLink(wallet,{cardId:card.id,cardNumber:card.card_number,businessName:card.business_name,customerName:u.display_name,origin})});}));
 router.get('/api/card-qr',route(async(req,res)=>{const u=requireUser(req);const card=cardInfo(u.id);if(!card)throw new Error('No se pudo completar la operación.');const png=await QRCode.toBuffer(`CLUB:${card.number}`,{type:'png',width:240,margin:2});res.type('png').send(png);}));
-router.get('/api/me',(req,res)=>{ const user=current(req); if(!user)return res.json({user:null}); const role=db.prepare('SELECT role FROM business_memberships WHERE user_id=? AND business_id=?').get(user.id,business.id); const staffBusinesses=db.prepare('SELECT b.id,b.name FROM businesses b JOIN business_memberships m ON m.business_id=b.id WHERE m.user_id=? ORDER BY b.name').all(user.id); res.json({staffBusinesses,selectedBusinessId:business.id,user:{name:user.display_name,email:user.email,role:role?.role??null},business:db.prepare("SELECT b.name,b.theme,COALESCE(d.address,'') AS address,COALESCE(d.category,'') AS category,d.latitude,d.longitude,CASE WHEN d.banner IS NULL THEN 0 ELSE 1 END AS has_banner,CASE WHEN d.photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM businesses b LEFT JOIN business_details d ON d.business_id=b.id WHERE b.id=?").get(business.id),card:cardInfo(user.id),program:program(),baseEnabled:false}); });
+router.get('/api/me',(req,res)=>{ const user=current(req); if(!user)return res.json({user:null}); const role=db.prepare('SELECT role FROM business_memberships WHERE user_id=? AND business_id=?').get(user.id,business.id); const staffBusinesses=db.prepare('SELECT b.id,b.name FROM businesses b JOIN business_memberships m ON m.business_id=b.id WHERE m.user_id=? ORDER BY b.name').all(user.id); res.json({staffBusinesses,selectedBusinessId:business.id,user:{id:user.id,name:user.display_name,email:user.email,role:role?.role??null,onboardingComplete:!!db.prepare('SELECT onboarding_complete FROM users WHERE id=?').get(user.id).onboarding_complete,locationPreference:(()=>{const v=db.prepare('SELECT location_preference FROM users WHERE id=?').get(user.id).location_preference;return v===null?null:!!v})()},business:db.prepare("SELECT b.name,b.theme,COALESCE(d.address,'') AS address,COALESCE(d.category,'') AS category,d.latitude,d.longitude,CASE WHEN d.banner IS NULL THEN 0 ELSE 1 END AS has_banner,CASE WHEN d.photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM businesses b LEFT JOIN business_details d ON d.business_id=b.id WHERE b.id=?").get(business.id),card:cardInfo(user.id),program:program(),baseEnabled:false}); });
 function route(handler) { return async(req,res)=>{ try { await handler(req,res); } catch(error) { const safe=['Revisá los datos ingresados.','Ingresá a tu cuenta.','Esta cuenta no tiene acceso al panel del negocio.','No encontramos una tarjeta activa con ese número.','El correo ya está registrado.','Correo o contraseña incorrectos.','La compra no cumple el monto mínimo.','La recompensa ya no está disponible.','No se puede cambiar el programa después de registrar compras.','La contraseña supera el límite de 72 bytes.','Fecha de cumpleaños inválida.','Número de teléfono inválido.','Para WhatsApp ingresá un número válido.','La compra supera el límite del programa.','El descuento ya no está disponible o no cumple las condiciones.']; const message=safe.includes(error.message)?error.message:'No se pudo completar la operación.'; res.status(400).json({error:message}); } }; }
 router.post('/api/register',route(async(req,res)=>{
  if(limit(req,res,'register'))return;
@@ -156,7 +160,7 @@ router.post('/api/register',route(async(req,res)=>{
  if(db.prepare('SELECT 1 FROM users WHERE email=?').get(email)) throw new Error('El correo ya está registrado.');
  const userId=getRandomUUID(); const passHash=await bcrypt.hash(d.password,12);
  db.exec('BEGIN IMMEDIATE'); try {
- db.prepare('INSERT INTO users(id,email,display_name,password_hash) VALUES (?,?,?,?)').run(userId,email,d.name.trim(),passHash);
+ db.prepare('INSERT INTO users(id,email,display_name,password_hash,onboarding_complete) VALUES (?,?,?,?,0)').run(userId,email,d.name.trim(),passHash);
  db.exec('COMMIT'); }catch(e){db.exec('ROLLBACK');throw e;}
  if(config.production) {
    try { await sendMail(email,'verify',issueToken(db,userId,'verify')); } catch { return res.json({ok:true,verificationRequired:true,deliveryFailed:true}); }
@@ -187,10 +191,13 @@ router.post('/api/reset-password',route(async(req,res)=>{
  if(!id)return res.status(400).json({error:'El enlace es inválido o venció. Pedí uno nuevo.'});
  res.json({ok:true});
 }));
+router.post('/api/location-preference',route(async(req,res)=>{const u=requireUser(req);if(typeof req.body.enabled!=='boolean')throw new Error('Preferencia de ubicación inválida.');db.prepare('UPDATE users SET location_preference=? WHERE id=?').run(req.body.enabled?1:0,u.id);res.json({ok:true});}));
+router.post('/api/onboarding-complete',route(async(req,res)=>{const u=requireUser(req);db.prepare('UPDATE users SET onboarding_complete=1 WHERE id=?').run(u.id);res.json({ok:true});}));
 router.get('/api/businesses',route(async(req,res)=>{
  const u=requireUser(req);
  const businesses=db.prepare("SELECT b.id,b.name,b.theme,COALESCE(d.address,'') AS address,COALESCE(d.category,'') AS category,d.latitude,d.longitude,CASE WHEN d.banner IS NULL THEN 0 ELSE 1 END AS has_banner,CASE WHEN d.photo IS NULL THEN 0 ELSE 1 END AS has_photo,CASE WHEN c.id IS NULL THEN 0 ELSE 1 END AS joined FROM businesses b LEFT JOIN business_details d ON d.business_id=b.id LEFT JOIN cards c ON c.business_id=b.id AND c.user_id=? AND c.status='active' ORDER BY b.name").all(u.id);
- res.json({businesses});
+ const benefits=db.prepare('SELECT business_id,name,reward FROM extra_benefits WHERE active=1 ORDER BY created_at DESC').all();const grouped=new Map();for(const benefit of benefits){if(!grouped.has(benefit.business_id))grouped.set(benefit.business_id,[]);const list=grouped.get(benefit.business_id);if(list.length<3)list.push({name:benefit.name,reward:benefit.reward});}
+ res.json({businesses:businesses.map(b=>({...b,benefits:grouped.get(b.id)||[]}))});
 }));
 router.post('/api/join',route(async(req,res)=>{
  const u=requireUser(req),d=parse(req,schemas.businessSelection);
@@ -216,7 +223,7 @@ router.post('/api/redeem',route(async(req,res)=>{const staff=requireStaff(req),d
 router.get('/api/business-data',route(async(req,res)=>{
  requireStaff(req);
  const clients=db.prepare("SELECT c.card_number,c.id AS card_id,u.display_name FROM cards c JOIN users u ON u.id=c.user_id WHERE c.business_id=? AND c.status='active' ORDER BY u.display_name").all(business.id);
- const benefits=db.prepare("SELECT b.id,b.name,CASE WHEN EXISTS(SELECT 1 FROM benefit_first_purchase fp WHERE fp.benefit_id=b.id) THEN 'first_purchase' WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,b.active,d.day_of_month,ul.max_per_day,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id WHERE b.business_id=? ORDER BY b.created_at DESC").all(business.id);
+ const benefits=db.prepare("SELECT b.id,b.name,CASE WHEN EXISTS(SELECT 1 FROM benefit_first_purchase fp WHERE fp.benefit_id=b.id) THEN 'first_purchase' WHEN d.day_of_month IS NOT NULL THEN 'monthday' WHEN bp.period='month' AND b.kind='birthday' THEN 'birthday_month' ELSE b.kind END AS kind,b.reward,b.target,b.minimum_minor,b.points_step_minor,b.weekday,b.month,b.active,d.day_of_month,ul.max_per_day,(SELECT starts_on FROM benefit_schedule WHERE benefit_id=b.id) AS starts_on,(SELECT ends_on FROM benefit_schedule WHERE benefit_id=b.id) AS ends_on,COALESCE((SELECT weekdays FROM benefit_schedule WHERE benefit_id=b.id),127) AS weekdays,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS discount_cap_minor FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_usage_limits ul ON ul.benefit_id=b.id WHERE b.business_id=? AND NOT EXISTS (SELECT 1 FROM benefit_deleted x WHERE x.benefit_id=b.id) ORDER BY b.created_at DESC").all(business.id);
  const campaigns=db.prepare("SELECT c.id,c.name,c.channel,c.subject,c.message,c.created_at,COALESCE(SUM(d.status='sent'),0) AS sent,COALESCE(SUM(d.status='failed'),0) AS failed,COALESCE(SUM(d.status='pending')+SUM(d.status='sending'),0) AS pending,COALESCE(SUM(d.status='skipped'),0) AS skipped FROM campaigns c LEFT JOIN campaign_deliveries d ON d.campaign_id=c.id WHERE c.business_id=? GROUP BY c.id ORDER BY c.created_at DESC").all(business.id);
  const eligible=db.prepare("SELECT SUM(CASE WHEN p.email_marketing=1 THEN 1 ELSE 0 END) AS email,SUM(CASE WHEN p.whatsapp_marketing=1 AND p.phone IS NOT NULL AND p.phone<>'' THEN 1 ELSE 0 END) AS whatsapp FROM cards c LEFT JOIN customer_profiles p ON p.user_id=c.user_id WHERE c.business_id=? AND c.status='active'").get(business.id);
  const baseEnabled=false;
@@ -224,12 +231,15 @@ router.get('/api/business-data',route(async(req,res)=>{
 }));
 router.post('/api/benefit',route(async(req,res)=>{
  const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.benefit);
+ const validDate=value=>!value||(/^\d{4}-\d{2}-\d{2}$/.test(value)&&!Number.isNaN(Date.parse(`${value}T12:00:00Z`))&&new Date(`${value}T12:00:00Z`).toISOString().slice(0,10)===value);
+ if(!validDate(d.startsOn)||!validDate(d.endsOn)||(d.startsOn&&d.endsOn&&d.startsOn>d.endsOn))throw new Error('Revisá las fechas de vigencia.');
  if(d.discountCapMinor!=null&&!discountPercent(d.reward))throw new Error('El tope requiere un descuento porcentual válido.');
  if(d.kind==='first_purchase'&&!discountPercent(d.reward))throw new Error('Para primera compra ingresá un porcentaje, por ejemplo: 20% de descuento.');
  const id=getRandomUUID();
  db.exec('BEGIN IMMEDIATE');
  try {
   db.prepare('INSERT INTO extra_benefits(id,business_id,name,kind,reward,target,minimum_minor,points_step_minor,weekday,month) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id,business.id,d.name.trim(),['monthday','first_purchase'].includes(d.kind)?'month':d.kind==='birthday_month'?'birthday':d.kind,d.reward.trim(),d.target,d.minimumMinor,d.pointsStepMinor,d.weekday,d.month);
+  if(d.startsOn||d.endsOn||d.weekdays!==undefined)db.prepare('INSERT INTO benefit_schedule(benefit_id,starts_on,ends_on,weekdays) VALUES (?,?,?,?)').run(id,d.startsOn||null,d.endsOn||null,d.weekdays??127);
   if(d.kind==='first_purchase')db.prepare('INSERT INTO benefit_first_purchase(benefit_id) VALUES (?)').run(id);
   if(d.discountCapMinor!=null)db.prepare('INSERT INTO benefit_discount_caps(benefit_id,cap_minor) VALUES (?,?)').run(id,d.discountCapMinor);
   if(d.kind==='monthday') db.prepare('INSERT INTO benefit_month_days(benefit_id,day_of_month) VALUES (?,?)').run(id,d.dayOfMonth);
@@ -239,12 +249,45 @@ router.post('/api/benefit',route(async(req,res)=>{
  } catch(error) {db.exec('ROLLBACK');throw error;}
  res.json({ok:true});
 }));
+router.post('/api/benefit-edit',route(async(req,res)=>{
+ const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');
+ const d=parse(req,schemas.benefit.extend({id:iv.string().uuid()}));
+ const validDate=value=>!value||(/^\d{4}-\d{2}-\d{2}$/.test(value)&&!Number.isNaN(Date.parse(`${value}T12:00:00Z`))&&new Date(`${value}T12:00:00Z`).toISOString().slice(0,10)===value);
+ if(!validDate(d.startsOn)||!validDate(d.endsOn)||(d.startsOn&&d.endsOn&&d.startsOn>d.endsOn))throw new Error('Revisá las fechas de vigencia.');
+ if(d.discountCapMinor!=null&&!discountPercent(d.reward))throw new Error('El tope requiere un descuento porcentual válido.');
+ db.exec('BEGIN IMMEDIATE');try{
+  const b=db.prepare(`SELECT b.*,d.day_of_month,bp.period AS birthday_period,EXISTS(SELECT 1 FROM benefit_first_purchase fp WHERE fp.benefit_id=b.id) AS is_first,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=b.id) AS cap FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id WHERE b.id=? AND b.business_id=? AND NOT EXISTS(SELECT 1 FROM benefit_deleted x WHERE x.benefit_id=b.id)`).get(d.id,business.id);
+  if(!b)throw new Error('Beneficio no encontrado.');
+  const kind=b.is_first?'first_purchase':b.day_of_month!=null?'monthday':b.kind==='birthday'&&b.birthday_period==='month'?'birthday_month':b.kind;
+  if(kind!==d.kind)throw new Error('No se puede cambiar el tipo de un beneficio existente.');
+  if(kind==='first_purchase'&&!discountPercent(d.reward))throw new Error('Para primera compra ingresá un porcentaje válido.');
+  const hasRewards=!!db.prepare('SELECT 1 FROM extra_rewards WHERE benefit_id=? LIMIT 1').get(d.id);
+  if(hasRewards&&(b.reward!==d.reward.trim()||b.minimum_minor!==d.minimumMinor||(b.cap??null)!==(d.discountCapMinor??null)))throw new Error('Ya existen premios emitidos: para cambiar premio, mínimo o tope creá otro beneficio.');
+  const maxBalance=db.prepare('SELECT COALESCE(MAX(balance),0) AS balance FROM extra_progress WHERE benefit_id=?').get(d.id).balance;
+  if(['stamps','points'].includes(kind)&&maxBalance>=d.target)throw new Error('La nueva meta debe superar el progreso actual de todos los clientes.');
+  db.prepare('UPDATE extra_benefits SET name=?,reward=?,target=?,minimum_minor=?,points_step_minor=?,weekday=?,month=? WHERE id=? AND business_id=?').run(d.name.trim(),d.reward.trim(),d.target,d.minimumMinor,d.pointsStepMinor,d.weekday,d.month,d.id,business.id);
+  if(kind==='monthday')db.prepare('UPDATE benefit_month_days SET day_of_month=? WHERE benefit_id=?').run(d.dayOfMonth,d.id);
+  db.prepare('INSERT INTO benefit_schedule(benefit_id,starts_on,ends_on,weekdays) VALUES (?,?,?,?) ON CONFLICT(benefit_id) DO UPDATE SET starts_on=excluded.starts_on,ends_on=excluded.ends_on,weekdays=excluded.weekdays').run(d.id,d.startsOn||null,d.endsOn||null,d.weekdays??127);
+  if(d.discountCapMinor==null)db.prepare('DELETE FROM benefit_discount_caps WHERE benefit_id=?').run(d.id);else db.prepare('INSERT INTO benefit_discount_caps(benefit_id,cap_minor) VALUES (?,?) ON CONFLICT(benefit_id) DO UPDATE SET cap_minor=excluded.cap_minor').run(d.id,d.discountCapMinor);
+  if(['weekday','monthday','month','birthday','birthday_month'].includes(kind)&&d.maxPerDay!==undefined)db.prepare('INSERT INTO benefit_usage_limits(benefit_id,max_per_day) VALUES (?,?) ON CONFLICT(benefit_id) DO UPDATE SET max_per_day=excluded.max_per_day').run(d.id,d.maxPerDay);
+  db.exec('COMMIT');
+ }catch(error){db.exec('ROLLBACK');throw error;}
+ res.json({ok:true});
+}));
+router.post('/api/benefit-delete',route(async(req,res)=>{
+ const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');
+ const d=parse(req,iv.object({id:iv.string().uuid()}).strict());db.exec('BEGIN IMMEDIATE');try{
+  const result=db.prepare('UPDATE extra_benefits SET active=0 WHERE id=? AND business_id=? AND NOT EXISTS(SELECT 1 FROM benefit_deleted x WHERE x.benefit_id=extra_benefits.id)').run(d.id,business.id);
+  if(!result.changes)throw new Error('Beneficio no encontrado.');
+  db.prepare('INSERT INTO benefit_deleted(benefit_id) VALUES (?)').run(d.id);db.exec('COMMIT');
+ }catch(error){db.exec('ROLLBACK');throw error;}res.json({ok:true});
+}));
 router.post('/api/appearance',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.appearance);if((d.latitude==null)!==(d.longitude==null))throw new Error('Revisá los datos ingresados.');db.prepare('UPDATE businesses SET name=?,theme=? WHERE id=?').run(d.name.trim(),d.theme,business.id);if(d.address!==undefined)db.prepare("INSERT INTO business_details(business_id,address,category,latitude,longitude) VALUES (?,?,?,?,?) ON CONFLICT(business_id) DO UPDATE SET address=excluded.address,category=excluded.category,latitude=excluded.latitude,longitude=excluded.longitude").run(business.id,d.address.trim(),(d.category||'').trim(),d.latitude??null,d.longitude??null);res.json({ok:true});}));
 router.post('/api/card-theme',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const theme=req.body?.theme;if(!['forest','terracotta','sage'].includes(theme))throw new Error('Revisá los datos ingresados.');db.prepare('UPDATE businesses SET theme=? WHERE id=?').run(theme,business.id);res.json({ok:true});}));
 router.post('/api/benefit-usage-limit',route(async(req,res)=>{
  const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');
  const d=parse(req,iv.object({id:iv.string().uuid(),maxPerDay:iv.number().int().min(0).max(1000)}).strict());
- const benefit=db.prepare("SELECT id FROM extra_benefits WHERE id=? AND business_id=? AND kind IN ('weekday','month','birthday')").get(d.id,business.id);
+ const benefit=db.prepare("SELECT id FROM extra_benefits WHERE id=? AND business_id=? AND kind IN ('weekday','month','birthday') AND NOT EXISTS(SELECT 1 FROM benefit_deleted x WHERE x.benefit_id=extra_benefits.id)").get(d.id,business.id);
  if(!benefit)return res.status(404).json({error:'Beneficio no encontrado.'});
  db.prepare('INSERT INTO benefit_usage_limits(benefit_id,max_per_day) VALUES (?,?) ON CONFLICT(benefit_id) DO UPDATE SET max_per_day=excluded.max_per_day').run(d.id,d.maxPerDay);
  res.json({ok:true});
@@ -252,11 +295,12 @@ router.post('/api/benefit-usage-limit',route(async(req,res)=>{
 router.post('/api/benefit-discount-cap',route(async(req,res)=>{
  const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');
  const d=parse(req,iv.object({id:iv.string().uuid(),capMinor:iv.number().int().min(1).max(10000000000).nullable()}).strict());
- const b=db.prepare("SELECT reward FROM extra_benefits WHERE id=? AND business_id=?").get(d.id,business.id);
+ const b=db.prepare("SELECT reward,(SELECT cap_minor FROM benefit_discount_caps WHERE benefit_id=extra_benefits.id) AS cap FROM extra_benefits WHERE id=? AND business_id=? AND NOT EXISTS(SELECT 1 FROM benefit_deleted x WHERE x.benefit_id=extra_benefits.id)").get(d.id,business.id);
  if(!b||!discountPercent(b.reward))throw new Error('El beneficio no admite un tope de descuento.');
+ if((b.cap??null)!==d.capMinor && db.prepare('SELECT 1 FROM extra_rewards WHERE benefit_id=? LIMIT 1').get(d.id))throw new Error('Ya existen premios emitidos: para cambiar el tope creá otro beneficio.');
  if(d.capMinor===null)db.prepare('DELETE FROM benefit_discount_caps WHERE benefit_id=?').run(d.id);else db.prepare('INSERT INTO benefit_discount_caps(benefit_id,cap_minor) VALUES (?,?) ON CONFLICT(benefit_id) DO UPDATE SET cap_minor=excluded.cap_minor').run(d.id,d.capMinor);res.json({ok:true});
 }));
-router.post('/api/benefit-toggle',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.toggle);const result=db.prepare('UPDATE extra_benefits SET active=? WHERE id=? AND business_id=?').run(d.active?1:0,d.id,business.id);if(result.changes!==1)throw new Error('No se pudo completar la operación.');res.json({ok:true});}));
+router.post('/api/benefit-toggle',route(async(req,res)=>{const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');const d=parse(req,schemas.toggle);const result=db.prepare('UPDATE extra_benefits SET active=? WHERE id=? AND business_id=? AND NOT EXISTS(SELECT 1 FROM benefit_deleted x WHERE x.benefit_id=extra_benefits.id)').run(d.active?1:0,d.id,business.id);if(result.changes!==1)throw new Error('No se pudo completar la operación.');res.json({ok:true});}));
 router.post('/api/campaign',route(async(req,res)=>{
  const staff=requireStaff(req);if(!['owner','admin'].includes(staff.role))throw new Error('Esta cuenta no tiene acceso al panel del negocio.');
  const d=parse(req,schemas.campaign);
@@ -290,6 +334,7 @@ router.get('/api/client-history',route(async(req,res)=>{
  const purchases=db.prepare('SELECT p.amount_minor,p.created_at,u.display_name AS staff_name FROM purchases p JOIN users u ON u.id=p.actor_id WHERE p.card_id=? AND p.business_id=? ORDER BY p.created_at DESC LIMIT 250').all(card.id,business.id);
  res.json({purchases});
 }));
+router.get('/api/metrics',route(async(req,res)=>{requireStaff(req);res.set('Cache-Control','no-store');res.json(businessMetrics(db,business.id));}));
 router.get('/api/sales-day',route(async(req,res)=>{
  requireStaff(req);const day=String(req.query.day||'');
  if(!/^\d{4}-\d{2}-\d{2}$/.test(day)||Number.isNaN(Date.parse(`${day}T12:00:00Z`))||new Date(`${day}T12:00:00Z`).toISOString().slice(0,10)!==day)return res.status(400).json({error:'Elegí una fecha válida.'});

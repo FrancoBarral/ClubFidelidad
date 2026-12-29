@@ -1,5 +1,12 @@
 import { randomUUID as getRandomUUID } from 'node:crypto';
 
+export function scheduleAllows(schedule,now=new Date()) {
+ if(!schedule)return true;
+ const date=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Argentina/Buenos_Aires',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
+ const [year,month,day]=date.split('-').map(Number);
+ const weekday=new Date(Date.UTC(year,month-1,day)).getUTCDay();
+ return (!schedule.starts_on||date>=schedule.starts_on)&&(!schedule.ends_on||date<=schedule.ends_on)&&!!(schedule.weekdays & (1<<weekday));
+}
 // Todas las reglas de fecha usan el horario del comercio piloto en Argentina.
 export function temporalPeriod(benefit,birthday,now=new Date()) {
  const date=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Argentina/Buenos_Aires',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
@@ -21,9 +28,10 @@ export function usageAvailability(db,cardId,benefitId,period,now=new Date()) {
 /** Ejecutar dentro de la misma transacción que registra la compra. */
 export function applyBenefits(db, {businessId,cardId,purchaseId,amountMinor,now = new Date(),recordPoints = false,eligibilityAmountMinor = amountMinor}) {
  const birthday=db.prepare('SELECT p.birthday FROM cards c LEFT JOIN customer_profiles p ON p.user_id=c.user_id WHERE c.id=? AND c.business_id=?').get(cardId,businessId)?.birthday;
- const benefits=db.prepare('SELECT b.*, d.day_of_month, bp.period AS birthday_period FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at,b.id').all(businessId);
+ const benefits=db.prepare('SELECT b.*, d.day_of_month, bp.period AS birthday_period, s.starts_on,s.ends_on,COALESCE(s.weekdays,127) AS weekdays FROM extra_benefits b LEFT JOIN benefit_month_days d ON d.benefit_id=b.id LEFT JOIN benefit_birthday_periods bp ON bp.benefit_id=b.id LEFT JOIN benefit_schedule s ON s.benefit_id=b.id WHERE b.business_id=? AND b.active=1 ORDER BY b.created_at,b.id').all(businessId);
  let awarded=0;
  for(const b of benefits){
+   if(!scheduleAllows(b,now))continue;
    if(db.prepare('SELECT 1 FROM benefit_first_purchase WHERE benefit_id=?').get(b.id))continue;
    if(eligibilityAmountMinor < b.minimum_minor) continue;
    const temporal=['weekday','month','birthday'].includes(b.kind);

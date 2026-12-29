@@ -26,6 +26,8 @@ export function openDatabase(path = resolve(process.env.CLUB_DATABASE_PATH || 'd
   db.exec(`CREATE TABLE IF NOT EXISTS login_attempts (
     address_hash TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires_at INTEGER NOT NULL
   ); CREATE INDEX IF NOT EXISTS login_attempts_expiry ON login_attempts(expires_at);`);
+  if (!db.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'location_preference')) db.exec('ALTER TABLE users ADD COLUMN location_preference INTEGER DEFAULT NULL CHECK(location_preference IN (0,1))');
+  if (!db.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'onboarding_complete')) db.exec('ALTER TABLE users ADD COLUMN onboarding_complete INTEGER NOT NULL DEFAULT 1');
   if (!db.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'email_verified')) db.exec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0');
   db.exec(`CREATE TABLE IF NOT EXISTS account_tokens (
     token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
